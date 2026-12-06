@@ -158,8 +158,9 @@ def test_notice_already_terminal(monkeypatch):
     monkeypatch.setattr(notice_mod, "check_chat_id", lambda v: (v, None, book))
     chunk = asyncio.run(agent_tools_notice("chat-done"))
     text = _chunk_text(chunk)
-    assert "目标会话未注册完成通知" in text
-    assert get_manager().get_notice("chat-done") is None
+    # v6 决策 1：终态会话也允许注册（挂轮询器等下一次 running→idle）
+    assert "完成通知已注册" in text
+    assert get_manager().get_notice("chat-done") is not None
 
 
 def test_notice_cancel(monkeypatch):
@@ -181,7 +182,8 @@ def test_notice_cancel(monkeypatch):
     monkeypatch.setattr(notice_mod, "locate_chat", _fake_loc)
     chunk = asyncio.run(agent_tools_notice("chat-cx", cancel=True))
     assert "已取消" in _chunk_text(chunk)
-    assert mgr.get_notice("chat-cx").cancelled
+    # v6：主动 cancel = 物理移除出口，记录不再滞留
+    assert mgr.get_notice("chat-cx") is None
 
 
 def test_notice_reregister_idempotent(monkeypatch):

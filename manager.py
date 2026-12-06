@@ -144,8 +144,10 @@ class NoticeRecord:
     registered_at: datetime = field(default_factory=datetime.now)
     cancelled: bool = False
     completion_sent: bool = False
+    fired_turn_id: Optional[str] = None   # 已入队的回合标识（turn.started_at ISO）；
+                                          # 与 completion_sent 同对象，按回合身份幂等（v6）
     last_error: str = ""          # failed 终态时由 on_turn_finished 填充
-    watch_task: Optional[object] = None   # 未簿记兜底监视协程（cancel 时取消）
+    watch_task: Optional[object] = None   # 保留兼容（旧测试/直调）；新方案不再启动私有 watch_task
 
 
 # ── 簿记单例 ──────────────────────────────────────────────
@@ -309,10 +311,16 @@ class AgentToolsManager:
         return self.notice_records.get(chat_id)
 
     def cancel_notice(self, chat_id: str) -> Optional[NoticeRecord]:
-        record = self.notice_records.get(chat_id)
-        if record is not None:
-            record.cancelled = True
-        return record
+        """主动 cancel 出口（v6 决策 7）：物理移除，返回记录供置位/撤在途。
+
+        本方法只做 pop；notifier.cancel 拿到返回记录后置 cancelled=True
+        （在途批次复查用）并撤待发条目。顺序：pop → 置位 → 撤在途 → 擦 meta。
+        """
+        return self.notice_records.pop(chat_id, None)
+
+    def remove_notice(self, chat_id: str) -> Optional[NoticeRecord]:
+        """子会话/主会话删除出口（v6 决策 7）：物理移除注册关系。"""
+        return self.notice_records.pop(chat_id, None)
 
     def all_notices(self) -> "list[NoticeRecord]":
         return list(self.notice_records.values())
@@ -346,13 +354,9 @@ class AgentToolsManager:
             del self.spawn_records[chat_id]
             expired += 1
 
-        # 已投递 / 已取消的 NoticeRecord
-        for chat_id in [
-            cid for cid, n in self.notice_records.items()
-            if (n.completion_sent or n.cancelled)
-            and now - n.registered_at > ttl_delta
-        ]:
-            del self.notice_records[chat_id]
+        # NoticeRecord 不参与 TTL 清理（v6 决策 7：注册关系仅三条移除出口——
+        # 子会话删除/主会话删除/主动 cancel。原 TTL 删除是事实第 4 出口，
+        # 会误清活跃长期注册；registered_at 仅审计用）
 
         # LRU：超出上限按最后活动时间从旧到新淘汰（running 记录顺延跳过
         # ——其消费者会把终态写进被淘汰的孤儿对象，复审 C-L3）

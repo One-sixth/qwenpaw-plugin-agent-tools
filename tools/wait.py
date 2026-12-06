@@ -18,7 +18,7 @@ try:
     )
     from ..session_reader import read_latest_turn_body
     from ..submit import get_workspace
-    from ..utils import locate_chat, make_error, make_success
+    from ..utils import AGG_SEPARATOR, locate_chat, make_error, make_success
     from .common import (check_chat_id, chunk_text, describe_terminal,
                          normalize_chat_id_list, truncate_wait_body)
 except ImportError:  # 兼容 pytest 直接以项目根导入
@@ -32,7 +32,7 @@ except ImportError:  # 兼容 pytest 直接以项目根导入
     )
     from session_reader import read_latest_turn_body
     from submit import get_workspace
-    from utils import locate_chat, make_error, make_success
+    from utils import AGG_SEPARATOR, locate_chat, make_error, make_success
     from tools.common import (check_chat_id, chunk_text, describe_terminal,
                               normalize_chat_id_list, truncate_wait_body)
 
@@ -218,7 +218,8 @@ async def agent_tools_wait(chat_id, timeout: int | float | str = 900):
             continue
         all_err = all_err and bool(getattr(ch, "is_error", False))
         blocks.append(f"### 会话 {raw}\n{chunk_text(ch)}")
-    joined = "\n\n".join(blocks)
+    # 多会话块间用统一分隔线（process-tools 同款）；无 header，首块直接开头
+    joined = AGG_SEPARATOR.join(blocks)
     return make_error(joined) if all_err else make_success(joined)
 
 

@@ -325,11 +325,16 @@ SpawnRecord:  # 每 chat 一条
 _SessionQueue:  # 独立结构（communicate 目标可以是任意会话）
     {chat_id: _SessionQueue(queue: deque, flusher_task, cancel_flag)}
 
-NoticeRecord:  # 见 3.4（target_* + wake_* 身份 + cancelled/completion_sent）
+NoticeRecord:  # 见 3.4（target_* + wake_* 身份 + cancelled/completion_sent/fired_turn_id）
+    # v6：注册关系持久到 chat.meta["agent_tools"]["notice"]（读写/擦除
+    # read-modify-write 保留 spawn 兄弟键）；投递状态（cancelled/
+    # completion_sent/fired_turn_id + per-target seen_running/
+    # round_started_at）全内存，重启清零
 ```
 
 - **消费者策略（复审 H1 采纳）**：spawn 与 communicate send 的提交**都建消费者**（收集 SSE + 写 TurnRecord 终态与 result_text——send 目标 chat 无 SpawnRecord 时**新建记录**（turns 从该回合起计），有则**追加 TurnRecord**；「不新建 SpawnRecord」仅指 notice 唤醒路径）
-- **TTL 清理（复审 M6 采纳）**：惰性清理——每次簿记访问（wait/notify/list/拦截判定入口）顺带扫描过期终态记录（24h）并按 500 条 LRU 淘汰；无后台任务
+- **TTL 清理（复审 M6 采纳，v6 修订）**：惰性清理——每次簿记访问（wait/list/拦截判定入口）顺带扫描过期终态 SpawnRecord（24h）并按 500 条 LRU 淘汰；**NoticeRecord 不参与 TTL**（v6 决策 7：注册关系仅三条移除出口——子会话删除连续 3 次查无 / 主会话删除 / 主动 cancel 物理移除）；无后台任务
+- **notice 触发（v6）**：双路汇入 `on_turn_finished(chat_id, status, text, turn_id=None)`——消费者路径写终态时传 `turn.started_at`；共享轮询器（每 3s 按 target_agent_id 分组取 running，per-agent tracker）观察 running→idle 补位读正文传同一 turn_id。幂等闸 `completion_sent and (turn_id is None or fired_turn_id == turn_id)`：同一轮只一条、每轮启停都通知；身份注册项 idle/终态均允许。重启后 `plugin._activate` 扫 chats.json 恢复注册关系（吞异常 + workspace hook 重试），投递状态内存初值，等下一次 running→idle 才通知。详见 `NOTICE_REDESIGN.md` v6
 
 ### 4.2 排队 flusher（竞态闭合）
 
@@ -417,11 +422,13 @@ qwenpaw-plugin-agent-tools/
 │   │                    #   get_session_state_dict/agentscope_msg_to_message/make_recall_history
 │   ├── test_spawn.py / test_communicate.py / test_wait.py / test_notice.py /
 │   ├── test_list_agent.py / test_list_session.py / test_context.py / test_manager.py / test_submit.py
+├── frontend/
+│   └── index.js         # 前端伴生：事件驱动自动刷新（原样套用 process-tools v0.8.0）
 ├── requirements.txt     # （预计仅测试依赖；运行时零第三方依赖，纯宿主内部 API）
 ├── README.md / CHANGELOG.md / AGENTS.md / MEMORY.md
 ```
 
-**不包含**（决策 18/19）：web_api.py（messenger in-process 化）、frontend/index.js（前端伴生暂不做）。
+**不包含**（决策 18）：web_api.py（messenger in-process 化）。前端伴生见决策 19（2026-12-07 已落地 frontend/index.js）。
 
 **meta.tools 逐工具声明**（name/description/icon/tool_type/target_param）：
 
@@ -460,7 +467,7 @@ qwenpaw-plugin-agent-tools/
 | console 气泡 60s 过期/500 条上限 | 忙等重投设计知晓此约束（气泡丢失不影响唤醒主链路） |
 | 簿记终态记录内存增长 | TTL 24h / 500 条 LRU，惰性清理 |
 | **tracker SSE buffer 随 run 增长**（「非一次性」长会话下更明显） | 宿主行为，插件不可控；消费者读完 SSE 后 run 终态 buffer 由宿主生命周期管理（合入核对 ❌建议4 补记） |
-| WebUI 不自动刷新（notice 唤醒落盘后） | 一期不做前端伴生（决策 19）；观察实际使用后再定 |
+| WebUI 不自动刷新（notice 唤醒落盘后） | 已落地前端伴生（决策 19 升级）：原样套用 process-tools v0.8.0 事件驱动刷新——通知气泡到达为信号，T1/T2 双检查后才整页 reload |
 
 ---
 
@@ -484,5 +491,5 @@ qwenpaw-plugin-agent-tools/
 16. 返回文案定稿（3.9①~⑨）；**精简原则：chat_id 完整值只在 [CHAT_ID] 行出现一次，示例行用参数名占位（LLM 自填），说明文字从简（作者拍板：uuid 长、吃 token）**
 17. **spawn 与 communicate send 提交都建消费者跟踪终态**；notice 唤醒不建消费者（fire-and-forget）；send 无簿记时新建 SpawnRecord
 18. **messenger in-process 化**：保留 run_wake 链路、notifier 直调，无 web_api.py、无 HTTP loopback（决策 11 全自洽）
-19. **前端伴生（自动刷新）一期不做**（唤醒落盘后 WebUI 不刷新问题观察后再定）
+19. **前端伴生（自动刷新）**——一期曾定「不做，观察后再定」（2026-11-16）；2026-12-07 升级为「原样套用 process-tools v0.8.0 事件驱动刷新」：后端 `_push_bubble` 发固定前缀 `[Agent会话通知]` + 摘要行 + 尾行 `chat_id=<父会话真 UUID>`（resolver 反查，失败写 unknown 不降级），前端 `frontend/index.js` 以气泡到达为明确事件信号，1s 非消费读 `/console/push-messages`、闸1 匹配当前会话、T1(前端 loading + 官方 status) 双活跃略过、随机等 3~4s、T2(后端活跃且前端不活跃) 才整页 reload（URL 复核 + 单次闸）、3s 超时略过、sessionStorage 去重。与 process-tools 共存时前缀/去重 key/SPA 标记全分开，互不干扰。不改宿主源码、不局部刷新（方案 A 已否定）。**聚合文本分隔线**（同日）：`utils.AGG_SEPARATOR`（24 个 `─` + 前后空行）供 wait 多会话与 notice `_join_notice_text` 共用；notice 多条加 `【Agent会话通知聚合 ×N】` 头、气泡摘要随之显示 ×N，单条直通不变。
 20. **list_agent / list_session 分名**：列 agent 与列会话是两个语义，拆名防混淆（作者拍板）

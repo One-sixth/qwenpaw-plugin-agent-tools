@@ -1,6 +1,37 @@
 # 更新日志
 
 
+## 0.2.8（2026-12-07）
+
+前端伴生：原样套用 process-tools v0.8.0 的「通知气泡驱动自动刷新」（决策 19 从「观察后再定」升级为落地）。
+
+- **背景**：notice 唤醒父会话落盘后 WebUI 不自动刷新，处理回复需手动刷新才可见。官方 QwenPaw 无主动刷新 API（前端桥只有 `chat.submit` 与 UI 槽），方案 A（改宿主 `ChatSessionInitializer` + 局部刷新）已否定——patch 够不到编译产物。锁定「整页 reload」为唯一手段，目标是减少无效刷新而非局部刷新。
+- **后端气泡改造**（`notifier.py` `_push_bubble`）：签名 `(session_id, text)` → `(agent_id, session_id, text)`；气泡从「通知全文直塞」改为三行——固定前缀 `[Agent会话通知]` + 摘要行（取通知文本里第一个非前缀非空行，跳过前缀避免重复）+ 尾行 `chat_id=<真 chat UUID>`；chat_id 用宿主 resolver `find_chat_matches(load_config(), wake_session_id, agent_id)` 反查**父会话**（非 `build_notice_text` 里的子会话 `target_chat_id`，那是页面 UUID 对不上的根源）；反查无匹配/异常 → 写 `unknown` + WARNING 留痕，绝不降级 session_id（静默错数据禁令）；`sticky=True`。唤醒 prompt 全文（`_submit_turn` 的 text）保持不变，正文/结果只走 prompt、不进气泡。两处调用点补传 `wake_agent_id`。
+- **前端伴生**（新增 `frontend/index.js`，从 process-tools 复制后只改标识）：`BUBBLE_PREFIX=[Agent会话通知]\n`、`bubbleSeenKey=qatBubbleProbeSeen`（与 process-tools 的 qpt 分键）、`TAG=[agent-tools/live-refresh]`、SPA 标记 `__qatLiveRefreshInstalled`；逻辑一字未改——1s 非消费读 `GET /console/push-messages`、尾行 `chat_id=` 解析、闸1 匹配当前 URL 会话、T1（前端 loading 类 + 官方 `GET /api/chats/{id}/status`）双活跃略过、随机等 3~4s、T2（后端活跃且前端不活跃）才 `location.reload()`（reload 前 URL 复核 + `reloadTriggered` 单次闸）、3s 超时略过、sessionStorage 去重（上限 500）。
+- **plugin.json**：entry 加 `frontend: "frontend/index.js"`、description 补前端伴生说明。
+- **聚合分隔线**（同日追加，原样套用 process-tools）：`utils.py` 新增 `AGG_SEPARATOR = "\n\n" + "─"*24 + "\n\n"`（前后各一空行，wait 与 notice 共用常量防字面漂移）；`tools/wait.py` 多会话块间由 `"\n\n".join` 改为 `AGG_SEPARATOR.join`（单会话不受影响）；`notifier.py` 新增 `_join_notice_text`（单条直通；多条加 `【Agent会话通知聚合 ×N】\n\n` 头 + 分隔线），`_deliver` 改用它——LLM 可明确看出是 N 条独立结果，气泡摘要也随之显示 `×N`。顺带补上复审提的「聚合时气泡不显示条数」观感差异。
+- **测试**：新增 `tests/test_bubble_refresh.py`（6 用例：三行格式 / 反查成功用父会话真 UUID / 反查失败 unknown 不降级 / resolver 异常不阻断 / 正文不进气泡 / 无头时聚合摘要取第一条 agent_id 行），用 `monkeypatch.setitem` 注入假 qwenpaw 模块树（不污染全局、全套回归隔离）；`tests/test_multi_chat_id.py` +6 用例（分隔线字面 / wait 多会话有分隔线且单会话无 / 单条直通 / 多条聚合头+分隔线 / 空列表防御不拼 ×0 / `_deliver` 端到端带聚合头+分隔线+气泡摘要 ×N）；`node --check frontend/index.js` 语法通过。两轮无上下文对抗复审（气泡语义 / 共存冲突 / 摘要三行 / 调用点 / 测试真实性 / 静默兜底 / 唤醒全文；分隔线字面 / 单会话 / 聚合头语义 / 气泡联动 / 空 batch / 基线守护）抽验后采纳补强：第二轮抓出端到端用例「气泡摘要 ×N」用同表达式重算的假绿，改为捕获真实 `_push_bubble` 投递的气泡文本（patch `console_push_store.append`）断言第二行；`_join_notice_text` 补空列表防御。pytest **200 全绿**（188 + 12）。
+- **版本**：0.2.7 → 0.2.8（未发布，待作者定夺热装/提交/release）。
+
+
+## 0.2.7（2026-12-05）
+
+notice 机制重构：注册关系持久化 + 重启恢复 + 共享轮询器 + 每轮启停都通知。
+
+- **问题修复**：子 agent 意外停下（消费者被取消）不发通知（原 `submit.py` cancelled_now 跳过终态 + notice，且 `watch_untracked` 仅在注册时簿记缺失才启动，正常 spawn 无触发路径）；重启后通知关联丢失（notices 原本不持久化，重新注册被 `turn=None + idle` 守卫拒绝）
+- **注册关系持久化**：`chat.meta["agent_tools"]["notice"]`（与 spawn 身份兄弟键共存，读写/擦除均 read-modify-write，禁止整键覆盖；`persistence.py` 新增 `persist_notice_identity` / `erase_notice_identity` / `restore_notices_from_chats`）；投递状态（`completion_sent` / `fired_turn_id` / `seen_running` / `round_started_at`）全内存，重启清零
+- **共享轮询器**（`notifier.py`）：单一协程替代每条一个 watch_task；每 3s 按 `target_agent_id` 分组取 `list_active_tasks()`（宿主 tracker per-agent）后合并，成本 O(agent 数)/3s；观察 running→idle 迁移补位读正文触发
+- **幂等闸**（`on_turn_finished` 扩展 `turn_id: str | None = None`）：`completion_sent and (turn_id is None or fired_turn_id == turn_id)` → 同一轮只一条、每轮启停都通知；turn_id 统一取 `TurnRecord.started_at`（消费者两处 + 轮询器补位同源）；`None` 退化为旧 bool 语义兼容测试直调
+- **决策落地**：idle/终态会话均允许注册（挂轮询器等下一次 running→idle）；统一报 completed；投递期 workspace 未就绪忙等不丢弃；注册关系仅三条移除出口（子会话删除连续 3 次 get_chat=None / 主会话删除 / 主动 cancel 物理移除），TTL 不再删 notice
+- **恢复入口**：`plugin._activate` 调 `restore_notices_from_chats`（扫盘吞异常不外抛，失败留待 `context._api.register_workspace_created_hook(reload_safe=True)` 重试）；卸载 `ResourceScope` 自动取消托管任务，未托管残留 cancel 后 await gather 收尾
+- **验收**：pytest **186 全绿**（167 旧断言维护 7 + 新增 19）；`git diff --name-only` 守住 `tools/communicate.py`/`schemas.py` 零改动（挂起任务 new/compact 未碰）；工作树内部名称扫描 0 命中
+- **方案文档**：`NOTICE_REDESIGN.md`（v6，六轮无上下文子 agent 对抗复审收敛）
+- **描述改写**（作者报「description 不像说人话」）：schema 与 plugin.json 的 notice 描述改为口语化——「给子会话注册完成通知。子会话每完成一轮就会通知你一次，同一轮只发一条；通知会等你停手（当前回合空闲）才送达，连续干活期间先暂存。chat_id 可以传一个会话 id，也可以传 id 数组一次注册多个；cancel=True 取消注册。」（plugin.json 用精简版）；删掉术语堆砌与过时文案「目标会话未注册完成通知」（v6 已不返回）；`tools_schema.json` 快照刷新，`--check` 一致
+- **四路复审后修复（同日）**：四路无上下文/复用子 agent 对抗复审发现并全部抽验属实，已修：① 补主会话删除出口（`_deliver` 投递前 `get_chat_id_by_session` 连续 3 次确认 wake chat 不存在 → 移除+擦 meta，防已删会话被 `get_or_create_chat` 重建）；② `persist_spawn_identity` 改走 read-modify-write 保留 notice 兄弟键（原整键覆盖实测抹掉注册关系）；③ 5 个假绿测试改真测试（自证/复刻逻辑/源码文本断言 → 真调 `_poll_one`/`_poller_loop`/`_deliver` + AST 精确断言）；④ 轮询器 watchdog（循环体异常不杀死协程）、flusher 外层兜底（投递异常 batch 放回不丢）、恢复 hook 与幂等短路补挂轮询器、冷启动 chats.json 未就绪记 failure 供重试、cancel/删除擦 meta 用 repo fallback 防重启复活、删除扫描一次 load 省一次 I/O、删除出口清 poll_state；⑤ spawn 成功提示新增 `agent_tools_communicate(chat_id, action='send', text='新任务')` 引导（作者新需求）；同步清理过时 docstring；pytest **188 全绿**（+2 真测试），schema 快照一致
+- **挂起任务**：communicate 新增 `new`（新会话）/ `compact`（压缩上下文）两个 action，日后单独研究
+- **版本**：0.2.6 → 0.2.7（未发布，待作者定夺热装/提交/release）
+
+
 ## 0.2.6（2026-11-26）
 
 list_agent disabled 行去冗余说明（作者报「disabled（disabled，不可作 agent_id）」多余）。

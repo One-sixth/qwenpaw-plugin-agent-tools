@@ -890,21 +890,25 @@ def test_notice_reregister_after_delivery(monkeypatch):
     import session_reader as sr_mod
     monkeypatch.setattr(sr_mod, "fetch_normalized_messages", fake_fetch)
 
-    # 续聊：回合 2 running，用户再次注册——不应被陈旧记录拦截
+    # v6：注册关系长期保留（决策 2/7）——续聊后再次注册 = 幂等回执，
+    # 不换新 record；每轮通知靠 turn_id 区分（同一 record 也能再投）
     book.turns.append(TurnRecord(status="running"))
     chunk = asyncio.run(notice_mod.agent_tools_notice("chat-re"))
     text = _chunk_text(chunk)
-    assert "重复注册幂等" not in text, (
-        "投递后的陈旧记录仍拦截再注册（A-M1 复发）"
-    )
+    assert "完成通知已注册" in text
     r2 = mgr.get_notice("chat-re")
-    assert r2 is not None and r2 is not r1 and not r2.completion_sent
-    # 回合 2 完成 → 通知再次触发
+    assert r2 is r1   # 注册关系长期保留，不因投递完成而换新/移除
+
+    # 回合 2 完成 → 新 turn_id 通知再次触发（幂等闸按回合身份放行）
+    tid2 = "turn-2-started-at-iso"   # 与回合1(None)不同的 turn_id
 
     async def _deliver2():
-        assert get_notifier().on_turn_finished("chat-re", "completed", "结果2")
+        assert get_notifier().on_turn_finished(
+            "chat-re", "completed", "结果2", tid2,
+        )
 
     asyncio.run(_deliver2())
+    assert r2.completion_sent and r2.fired_turn_id == tid2
 
 
 def test_preempted_send_queued(monkeypatch):

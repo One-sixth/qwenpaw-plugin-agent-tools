@@ -42,6 +42,14 @@ class MockTracker:
             queue.put_nowait(None)   # sentinel：attach 即收尾（测试场景）
         return queue, True
 
+    async def list_active_tasks(self):
+        """v6 共享轮询器用：当前 running 的 run_key 集合。
+
+        statuses 末值为 "running" 时视为所有已知 run_key 均 running
+        （测试用 active_keys 显式声明；空则空集合）。
+        """
+        return set(getattr(self, "active_keys", []) or [])
+
     async def detach_subscriber(self, run_key, queue):
         self.detached.append((run_key, queue))
 

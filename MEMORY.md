@@ -2,7 +2,7 @@
 
 ## 一句话定位
 
-agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会话 + 续聊/等待/通知/上下文读取全链路 + 短 id（歧义拒绝+schema 可发现性）+ 簿记身份持久化 + 防误用三态 + schema 瘦身（8 工具，当前 v0.2.6，2026-11-17 首发，v0.2.0 起 SDK 形态）。
+agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会话 + 续聊/等待/通知/上下文读取全链路 + 短 id（歧义拒绝+schema 可发现性）+ 簿记身份持久化 + notice 注册关系持久化/重启恢复/共享轮询器 + 通知气泡驱动的前端自动刷新 + 防误用三态 + schema 瘦身（8 工具，2026-11-17 首发，SDK 形态）。
 
 ## 关键档案
 
@@ -11,7 +11,12 @@ agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会�
 - 架构与用法：见 `README.md`
 - 版本细节：见 `CHANGELOG.md`（每批次完整记录）
 
-## 当前状态（v0.2.6）
+## 当前状态（v0.2.7）
+
+- **前端伴生·通知气泡驱动刷新（2026-12-07，原样套用 process-tools v0.8.0）**：决策 19 从「观察后再定」升级为落地。后端 `_push_bubble(agent_id, session_id, text)` 发三行气泡：固定前缀 `[Agent会话通知]` + 摘要行（通知文本里首个非前缀非空行）+ 尾行 `chat_id=<父会话真 UUID>`。**关键语义**：尾行 chat_id 必须是 wake 父会话的 UUID（`find_chat_matches(load_config(), wake_session_id, agent_id)` 反查），绝不能用 `build_notice_text` 里的子会话 `target_chat_id`——前端拿它匹配当前页面 UUID，用子会话必然不刷/误刷；反查失败写 `unknown` + WARNING，不降级 session_id（静默错数据禁令）；`sticky=True`；唤醒 prompt 全文（_submit_turn 的 text）不变，正文/结果不进气泡。前端 `frontend/index.js`（从 process-tools 复制只改标识）：1s 非消费读 `/console/push-messages`、尾行解析、闸1 匹配当前 URL、T1(前端 loading + 官方 `/api/chats/{id}/status`) 双活跃略过、随机等 3~4s、T2(后端活跃且前端不活跃) 才整页 reload（URL 复核 + 单次闸）、3s 超时略过、sessionStorage 去重。与 process-tools 共存时前缀 `[Agent会话通知]` vs `[进程通知]`、去重 key qat vs qpt、SPA 标记 qat vs qpt 全分开。官方无主动刷新 API、方案 A（改宿主+局部刷新）已否定、锁定整页 reload 为唯一手段。**聚合分隔线**（同日）：`utils.AGG_SEPARATOR = "\n\n" + "─"*24 + "\n\n"`（wait 多会话 / notice 聚合共用常量防漂移，与 process-tools 字面一致）；wait 多会话块间用分隔线（单会话不变）；notice `_join_notice_text` 单条直通、多条加 `【Agent会话通知聚合 ×N】\n\n` 头 + 分隔线，气泡摘要随之显示 ×N。详见 DESIGN 决策 19 / CHANGELOG。
+
+- **notice 机制重构（v0.2.7，2026-12-05，未发布）**：注册关系持久到 `chat.meta["agent_tools"]["notice"]`（read-modify-write 保留 spawn 兄弟键）+ 重启恢复（`plugin._activate` 扫盘吞异常 + workspace hook 重试）+ 共享轮询器（per-agent 分组 `list_active_tasks()`，替代 N 个 watch_task）+ 幂等闸按 `turn_id`（`TurnRecord.started_at`，每轮一条/每轮都通知）；idle 允许注册、统一 completed、workspace 忙等、三条移除出口（TTL 不删）；`on_turn_finished` 扩展 `turn_id=None` 兼容旧调用；四路复审后补主会话删除出口、spawn 侧 RMW、5 个假绿测试改真测试、轮询器 watchdog/flusher 兜底/恢复 hook 挂轮询器等，pytest 188 全绿；spawn 成功提示加 send action 引导；方案 `NOTICE_REDESIGN.md` v6（六轮复审收敛）；`git diff --name-only` 守住 communicate.py/schemas.py 零改动（挂起任务 new/compact 未碰）。基线问题调查（级联停止，不碰）：宿主 `/console/chat/stop` 按 root 身份 force cancel 子 agent tool call（console.py:576 + _coordinator.py:469），作者自行决定发 issue 或绕过。
+
 
 - **list_agent disabled 行去冗余（v0.2.6，2026-11-26，作者报 bug）**：`tools/list_agent.py` 删局部变量 `enabled`，enabled 列从 `disabled（disabled，不可作 agent_id）` 改为纯 `disabled`；「disabled 不可作 agent_id」说明保留在表头（文案逐字未变），DESIGN §3.7 同步；测试补三条断言（表头保留说明 / disabled 行整行精确 + 行内负向 / enabled 行整行精确）；三路无上下文交叉复审（代码 / 文档契约 / 运行时热装）无 HIGH，抽验修掉 DESIGN 括注与表头字面不符、测试缺正向断言两处；schema 快照 `--check` 一致（8 工具）；167 测试全绿
 - **✅ 部署状态（2026-11-26）**：仓库 `plugin.json` = 0.2.6，已打包 `D:\Temp\qwenpaw-plugin-agent-tools-0.2.6.zip`（Python zipfile 按 `git ls-files -z` 原始相对路径写 46 条，⚠️ PowerShell `Compress-Archive -Path $files` 会把目录拍平到 zip 根、禁用）→ `qwenpaw plugin install <zip> --force` 返回 `active; enabled=True`；装机 `plugin.json` version=0.2.6、`tools/list_agent.py` 旧 `enabled` 变量已消失、表头完整；`qwenpaw plugin list` 显示 v0.2.6。**实机验收通过（下一回合）**：`agent_tools_list_agent` 输出 qa 行为 `QwenPaw_QA_Agent_0.2 ｜ QA Agent ｜ disabled ｜ Builtin Q&A helper ...`（行内冗余说明已消失、表头完整），印证「热装下一回合即生效、无需新会话」；安装当回合曾报 `generation 0 is no longer active`（工具仍绑旧 generation 的瞬态现象，非插件故障）；已 commit 并 push、发 release v0.2.6（作者授权）

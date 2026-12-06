@@ -108,37 +108,87 @@ class AgentToolsPlugin:
         logger.info("✓ Agent Tools 插件注册完成（8 个工具）")
 
     def _activate(self, context: PluginContext) -> None:
-        """激活：单例预热 + 资源注入 + 卸载清理登记（原 startup/shutdown
-        hook 等价物）。"""
+        """激活：单例预热 + 资源注入 + notice 恢复 + 卸载清理登记。"""
         manager = get_manager()
-        get_notifier()
-        manager.resources = context.resources  # flusher 托管（B3）
+        notifier = get_notifier()
+        manager.resources = context.resources  # flusher/轮询器托管（B3/v6）
         context.resources.defer(
             self._shutdown_tasks, "agent_tools_shutdown",
         )
 
+        # notice 注册关系恢复（v6 §3.7）：吞异常不外抛，失败留待 hook 重试
+        try:
+            from .persistence import restore_notices_from_chats
+            restored, failures = restore_notices_from_chats(manager)
+            if restored:
+                logger.info("notice 恢复：回填 %d 条注册关系", restored)
+            if failures:
+                self._register_restore_hook(context, failures)
+            # 轮询器无条件挂（幂等懒启动）：即使 restored==0，也不影响
+            # 后续 hook 重试恢复/新注册——防「死簿记」静默无通知（复审 MEDIUM）
+            notifier.ensure_polling()
+        except Exception:  # noqa: BLE001  绝不外抛（宿主 on_activate 回滚）
+            logger.warning("notice 恢复入口异常（不影响插件激活）",
+                           exc_info=True)
+
+    def _register_restore_hook(self, context, failures) -> None:
+        """workspace-created 回调：冷启动 chats.json 未就绪时重试恢复。
+
+        API 在 PluginApi（context._api 私有面）——PluginContext 只暴露
+        _api（sdk.py:81）；reload_safe=True 使 hook 在全量集合里，
+        冷启动已有 workspace 走 _fire_workspace_created_hooks 覆盖。
+        """
+        api = getattr(context, "_api", None)
+        if api is None:
+            return
+        try:
+            async def _retry(workspace_info=None, **kwargs):
+                try:
+                    from .persistence import restore_notices_from_chats
+                    restored, _ = restore_notices_from_chats()
+                    if restored:
+                        # hook 恢复成功也必须挂轮询器（复审 MEDIUM：否则
+                        # 冷启动恢复的注册关系成「死簿记」永不通知）
+                        get_notifier().ensure_polling()
+                except Exception:  # noqa: BLE001
+                    logger.warning("notice 恢复 hook 重试异常", exc_info=True)
+
+            api.register_workspace_created_hook(
+                "agent_tools_notice_restore", _retry, reload_safe=True,
+            )
+        except Exception:  # noqa: BLE001  API 缺失/签名不符 → 静默降级
+            logger.warning("notice 恢复 hook 注册失败（不影响插件激活）",
+                           exc_info=True)
+
     async def _shutdown_tasks(self) -> None:
-        """应用退出/插件卸载：取消全部登记任务（flusher/消费者/监视协程
-        ——设计 §7 承诺完整兑现，复审 C-H1）。"""
+        """插件卸载：取消未托管任务并 await 收尾，再 reset_manager。
+
+        v6：flusher/共享轮询器已走 spawn_managed（ResourceScope 自动取消，
+        不在手动清单内，见 §3.6）；本方法只清 background_tasks 与 queue
+        flusher 的未托管残留，cancel 后 await gather 防下个 await 前访问
+        已清空的 record。
+        """
         cancelled = 0
+        to_wait = []
 
         manager = get_manager()
         for queue in list(manager.session_queues.values()):
             task = queue.flusher_task
             if task is not None and not task.done():
                 task.cancel()
+                to_wait.append(task)
                 cancelled += 1
             queue.cancel_flag = True
 
-        # 消费者 / notice 监视协程（登记表统一取消）
-        cancelled += manager.cancel_all_tasks()
-
-        notifier = get_notifier()
-        for acc in list(notifier._accumulators.values()):
-            task = acc.flusher_task
-            if task is not None and not task.done():
+        # 消费者 / 遗留协程（登记表统一取消）
+        for task in list(manager.background_tasks):
+            if not task.done():
                 task.cancel()
+                to_wait.append(task)
                 cancelled += 1
+
+        if to_wait:
+            await asyncio.gather(*to_wait, return_exceptions=True)
 
         if cancelled:
             logger.info("Agent Tools 卸载：已取消 %d 个后台任务", cancelled)

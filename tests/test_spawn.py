@@ -102,6 +102,8 @@ def test_spawn_success_bookkeeping(monkeypatch):
     text = _chunk_text(chunk)
     assert "[CHAT_ID: chat-new]" in text
     assert "agent_tools_wait(chat_id)" in text
+    # spawn 成功提示含 send action 引导（作者新需求）
+    assert "agent_tools_communicate(chat_id, action='send'" in text
 
     # 身份前缀已注入
     assert "Agent「demo-agent」" in submitted["text"]

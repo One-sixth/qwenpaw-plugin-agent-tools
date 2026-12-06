@@ -56,6 +56,7 @@ _WAIT_HINT = (
     "完整 UUID；后续调用也支持其第一段 8 位 hex 简写）：\n"
     "  agent_tools_wait(chat_id) 等完成取正文（推荐）\n"
     "  agent_tools_notice(chat_id) 挂完成通知\n"
+    "  agent_tools_communicate(chat_id, action='send', text='新任务') 发新任务\n"
     "  agent_tools_communicate(chat_id, action='recv') 读进度\n"
     "  agent_tools_communicate(chat_id, action='stop') 停止"
 )

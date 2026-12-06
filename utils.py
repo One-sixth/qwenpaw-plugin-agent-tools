@@ -17,6 +17,10 @@ logger = logging.getLogger(__name__)
 
 # ── 常量 ──────────────────────────────────────────────────
 
+# 聚合文本统一分隔（wait 多会话 / notice 聚合共用，原样套用 process-tools）
+# 前后各一个空行；两处必须同一形态，抽常量避免字面量漂移。
+AGG_SEPARATOR = "\n\n" + "─" * 24 + "\n\n"
+
 # chat_id：UUID4 形态（宿主 get_or_create_chat 生成，全局唯一持久不变）
 CHAT_ID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"

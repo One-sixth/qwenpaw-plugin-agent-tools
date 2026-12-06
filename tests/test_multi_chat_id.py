@@ -199,8 +199,9 @@ def test_notice_multi_cancel(monkeypatch):
     )
     assert "已取消" in text
     assert "移除待发" not in text
-    assert mgr.get_notice("m-cx-1").cancelled
-    assert mgr.get_notice("m-cx-2").cancelled
+    # v6：主动 cancel = 物理移除出口
+    assert mgr.get_notice("m-cx-1") is None
+    assert mgr.get_notice("m-cx-2") is None
 
 
 def test_normalize_non_str_element():
@@ -384,9 +385,10 @@ def test_notice_single_terminal_exact(monkeypatch):
     b = _mk_book("m-ex-tm", "sub-ex-tm", "completed")
     ws = MockWorkspace(agent_id="child", task_tracker=MockTracker(["idle"]))
     _patch_notice(monkeypatch, {"m-ex-tm": b}, ws)
+    # v6 决策 1：终态会话也允许注册
     assert _chunk_text(
         asyncio.run(agent_tools_notice("m-ex-tm"))
-    ) == "目标会话未注册完成通知"
+    ) == "完成通知已注册"
 
 
 def test_notice_multi_header_full_id(monkeypatch):
@@ -528,9 +530,10 @@ def test_notice_single_idle_no_turn(monkeypatch):
     b = _mk_book("m-idle", "sub-idle")   # 无 turns
     ws = MockWorkspace(agent_id="child", task_tracker=MockTracker(["idle"]))
     _patch_notice(monkeypatch, {"m-idle": b}, ws)
+    # v6 决策 1：无 turn + idle 也允许注册
     assert _chunk_text(
         asyncio.run(agent_tools_notice("m-idle"))
-    ) == "目标会话未注册完成通知"
+    ) == "完成通知已注册"
 
 
 def test_notice_multi_all_success_is_error_false(monkeypatch):
@@ -568,3 +571,131 @@ def test_notice_multi_block_exception_isolated(monkeypatch):
     assert "完成通知已注册" in text
     assert "目标会话未找到，注册失败" in text
     assert getattr(chunk, "is_error", False) is False
+
+
+# ── 聚合分隔线（原样套用 process-tools）──
+
+def test_agg_separator_literal():
+    """统一分隔线：24 个 ─ + 前后各一空行（与 process-tools 字面一致）。"""
+    from utils import AGG_SEPARATOR
+
+    assert AGG_SEPARATOR == "\n\n" + "─" * 24 + "\n\n"
+
+
+def test_wait_multi_blocks_separated(monkeypatch):
+    """wait 多会话：块间有统一分隔线；单会话无分隔线。"""
+    from tools.wait import agent_tools_wait
+    from utils import AGG_SEPARATOR
+
+    b1 = _mk_book("sep-chat-a", "sub-sa", "completed")
+    b1.turns[0].result_text = "RA"
+    b2 = _mk_book("sep-chat-b", "sub-sb", "completed")
+    b2.turns[0].result_text = "RB"
+    ws = MockWorkspace(agent_id="child", task_tracker=MockTracker(["idle"]))
+    _patch_wait(monkeypatch, {"sep-chat-a": b1, "sep-chat-b": b2}, ws)
+
+    text = _chunk_text(asyncio.run(agent_tools_wait(["sep-chat-a", "sep-chat-b"])))
+    assert "### 会话 sep-chat-a" in text and "### 会话 sep-chat-b" in text
+    assert AGG_SEPARATOR in text, "两块之间有 24─ 分隔线（前后空行）"
+    assert text.count("─" * 24) == 1, "两块只一条分隔线"
+
+    # 单会话：不加分隔线
+    b3 = _mk_book("sep-single", "sub-ss", "completed")
+    b3.turns[0].result_text = "ONLY"
+    ws2 = MockWorkspace(agent_id="child", task_tracker=MockTracker(["idle"]))
+    _patch_wait(monkeypatch, {"sep-single": b3}, ws2)
+    single = _chunk_text(asyncio.run(agent_tools_wait("sep-single")))
+    assert "─" * 24 not in single, "单会话无分隔线"
+
+
+def test_join_notice_text_single_passthrough():
+    """notice 聚合：单条原样直通，不加头/分隔线。"""
+    from notifier import AgentToolsNotifier
+
+    one = "[Agent会话通知]\nagent_id=child\nchat_id=sub-x\n状态：completed"
+    assert AgentToolsNotifier._join_notice_text([one]) == one
+
+
+def test_join_notice_text_empty_returns_empty():
+    """空列表防御：不拼出 ×0 头（生产 _flusher 保证非空，此为兜底）。"""
+    from notifier import AgentToolsNotifier
+
+    assert AgentToolsNotifier._join_notice_text([]) == ""
+
+
+def test_join_notice_text_multi_with_header_and_separator():
+    """notice 聚合：多条加 `×N` 头 + 统一分隔线，正文不丢。"""
+    from notifier import AgentToolsNotifier
+    from utils import AGG_SEPARATOR
+
+    a = "[Agent会话通知]\nagent_id=A\n状态：completed\n正文A"
+    b = "[Agent会话通知]\nagent_id=B\n状态：completed\n正文B"
+    out = AgentToolsNotifier._join_notice_text([a, b])
+    assert out.startswith("【Agent会话通知聚合 ×2】\n\n"), "多条带聚合头"
+    assert AGG_SEPARATOR in out, "两条之间有 24─ 分隔线"
+    assert out.count("─" * 24) == 1
+    assert "正文A" in out and "正文B" in out, "两条正文都保留"
+    assert "agent_id=A" in out and "agent_id=B" in out
+
+    three = AgentToolsNotifier._join_notice_text([a, b, a])
+    assert three.startswith("【Agent会话通知聚合 ×3】")
+    assert three.count("─" * 24) == 2, "三条之间有两条分隔线"
+
+
+def test_deliver_uses_aggregation_header_e2e(monkeypatch):
+    """端到端：_deliver 聚合后的唤醒 text + 气泡摘要（真调用输出，非重算）。"""
+    import pytest
+
+    import submit as submit_mod
+    from notifier import get_notifier
+
+    captured = {}
+    bubbles = []
+
+    async def fake_submit(ws, sid, uid, ch, text, **kw):
+        captured["text"] = text
+        return submit_mod.SubmitResult(
+            "wake-chat", True, asyncio.Queue(),
+            {"producer_cancelled": False, "producer_error": None},
+        )
+
+    monkeypatch.setattr(submit_mod, "_submit_turn", fake_submit)
+    monkeypatch.setattr(
+        submit_mod, "get_workspace",
+        lambda aid: MockWorkspace(agent_id="parent",
+                                  task_tracker=MockTracker(["idle"])),
+    )
+    # 捕获真实 _push_bubble 投递的气泡文本（非重算表达式，防自证假绿）。
+    # _push_bubble 运行时 import append，须 patch 模块源头。
+    cps = pytest.importorskip("qwenpaw.app.console_push_store")
+
+    async def fake_push(session_id, bubble_text, *, sticky=False):
+        bubbles.append(bubble_text)
+
+    monkeypatch.setattr(cps, "append", fake_push)
+
+    rec = NoticeRecord(
+        target_chat_id="sub-e2e", target_agent_id="child",
+        target_session_id="se", wake_agent_id="parent", wake_user_id="u",
+        wake_session_id="wake-e2e", wake_channel="console",
+    )
+    get_manager().register_notice(rec)
+    nt = get_notifier()
+    key = ("parent", "u", "wake-e2e", "console")
+
+    async def _run():
+        # on_turn_finished 会启动 flusher task，必须在事件循环内调
+        nt.on_turn_finished("sub-e2e", "completed", "E1", "te1")
+        nt.on_turn_finished("sub-e2e", "completed", "E2", "te2")
+        acc = nt._accumulators.get(key)
+        await nt._deliver(key, acc, list(acc.items))
+
+    asyncio.run(_run())
+    text = captured["text"]
+    assert text.startswith("【Agent会话通知聚合 ×2】"), "唤醒 text 带聚合头"
+    assert text.count("─" * 24) == 1, "两条之间一条分隔线"
+
+    assert len(bubbles) == 1, "真实投递一条气泡"
+    lines = bubbles[0].split("\n")
+    assert lines[0] == "[Agent会话通知]", "气泡首行固定前缀"
+    assert lines[1] == "【Agent会话通知聚合 ×2】", "气泡摘要显示 ×N（真调用输出）"

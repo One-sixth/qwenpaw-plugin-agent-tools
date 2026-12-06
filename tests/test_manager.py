@@ -106,11 +106,16 @@ def test_notice_registry():
         wake_user_id="u", wake_session_id="s-ps", wake_channel="console",
     ))
     assert mgr.get_notice("chat-n") is rec
-    assert mgr.cancel_notice("chat-n") is rec
-    assert rec.cancelled
-    # TTL 清理：已取消 + 超龄 → 删
+    # v6 决策 7：注册关系仅三条移除出口，TTL 不再清理 notice
     rec.registered_at = now() - timedelta(hours=25)
     mgr.sweep_expired(ttl_hours=24)
+    assert mgr.get_notice("chat-n") is rec   # 超龄也不删
+    # 主动 cancel = 物理移除出口
+    assert mgr.cancel_notice("chat-n") is rec
+    assert mgr.get_notice("chat-n") is None
+    # 删除出口 remove_notice 同样物理移除
+    mgr.register_notice(rec)
+    assert mgr.remove_notice("chat-n") is rec
     assert mgr.get_notice("chat-n") is None
 
 

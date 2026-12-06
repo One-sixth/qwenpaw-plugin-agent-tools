@@ -247,7 +247,11 @@ async def consume_and_track(workspace, record, turn, result: SubmitResult) -> No
             # 全部触发不留缺口——此前条件为「刚判定的终态」才触发，
             # 异常分支先写终态导致通知被跳过）
             try:
-                get_notifier().on_turn_finished(chat_id, turn.status, "")
+                # v6：统一报 completed + 传 turn.started_at 作 turn_id
+                # （与轮询器补位同源，防同轮双发）
+                get_notifier().on_turn_finished(
+                    chat_id, "completed", "", turn.started_at.isoformat(),
+                )
             except Exception:  # noqa: BLE001
                 logger.warning("notice 触发失败（chat=%s）", chat_id,
                                exc_info=True)
@@ -298,8 +302,11 @@ async def consume_and_track(workspace, record, turn, result: SubmitResult) -> No
                 # completed/failed/cancelled 全部触发；观察丢失（消费者
                 # 被取消）不触发——监视协程/重注册路径兜底
                 try:
+                    # v6：统一报 completed + 传 turn.started_at 作 turn_id
+                    # （与轮询器补位同源，防同轮双发；异常分支同源传参）
                     get_notifier().on_turn_finished(
-                        chat_id, turn.status, turn.result_text or "",
+                        chat_id, "completed", turn.result_text or "",
+                        turn.started_at.isoformat(),
                     )
                 except Exception:  # noqa: BLE001
                     logger.warning("notice 触发失败（chat=%s）", chat_id,

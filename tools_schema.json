@@ -163,7 +163,7 @@
     "type": "function",
     "function": {
       "name": "agent_tools_notice",
-      "description": "注册子会话完成通知（每回合 completed/failed/cancelled 均触发）。通知在你停手（回合空闲）时投递，连续调工具期间暂存、停手补发。chat_id 可为单个或多个：多个时每块返回 `chat_id=<完整 id>`（无法解析的 id 原样回显）+ 结果行（完成通知已注册 / 完成通知已取消 / 目标会话未注册完成通知 / 目标会话未找到，注册失败 / 目标会话未找到，取消失败）。",
+      "description": "给子会话注册完成通知。子会话每完成一轮就会通知你一次，同一轮只发一条；通知会等你停手（当前回合空闲）才送达，连续干活期间先暂存。chat_id 可以传一个会话 id，也可以传 id 数组一次注册多个；cancel=True 取消注册。",
       "parameters": {
         "properties": {
           "chat_id": {
