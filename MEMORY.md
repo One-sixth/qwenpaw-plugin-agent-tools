@@ -72,7 +72,7 @@ agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会�
 - **前缀回访指引**：子 agent 可主动找发起者（设计初衷）——chat_id 反查 + 「这个 chat_id」就近指代；agent_id 保留（作者拍板）；「的子agent会话」标注删除
 - **驱逐区重叠 = 预期语义**（作者拍板）：hist.conversation_history 是全量日志，与可见区重叠符合预期无需除重——docstring 已注记防复审再误报
 - **flusher give_up 精确语义**：仅「空闲→投递→失败→放回队首」计次；running/被抢占不计；成功清零；10 次 → drop + sticky 气泡（队首消息发起者）+ ERROR
-- **运行中读内存态（作者拍板）**：宿主 QwenPaw 整轮结束才一次性 `save_session_state`——运行 30s 的会话文件全程为空，recv/context_read 读磁盘必得「无正文可读」（内部调试线程插桩实测：写盘前 3 次读均 nmsg=0，唯一一次写盘后 0.26s 读立即可见完整轮）。解决=插件 runtime hook（`POST_AGENT_BUILD` 注册 agent、`FINALLY` 注销；`ON_ERROR` 在 CancelledError 会被跳过故不能用）在 `_LIVE[session_id]` 持有运行中 agent；`fetch_normalized_messages` 内存命中优先——`agent.state.model_dump(mode="json")` 包成 `{"agent":{"state":raw}}` 喂 `_from_state_dict`（与磁盘 JSON 同结构，归一化/正文判定零改动），未命中/空结果/异常回退磁盘。范围=recv + context_read 最新轮（可见区），历史轮（负 idx→history DB）与 export 不受。PoC（monkeypatch AgentBuilder.build + fetch）实测运行中 6/14/22/30s 四次读取全 src=MEM、消息 4→4→8→8 增长、D1 随 D2 出现降级为自言自语。落地后两路无上下文复审：测试真实性路抓 1 假绿测试（空结果回退用 {} 被短路，改 context=[] 真触分支）+ 2 零覆盖分支（hook 测试永久 skip→注入 stub+reload 激活、异常回退补测）；代码路抓 MEDIUM-2（FINALLY 在 skip-agent 的 run 传 ctx.agent=None 会无条件删同 session 正在运行的注册→防线移到 _LiveAgentFinishHook：agent None 直接返回）+ MEDIUM-1（内存归一化失败 debug→warning 让降级可见），LOW 两项未采纳（串号概率极低、中间态正文属既有 classify 语义）。静态验证两 hook 可被 HookRegistry 接受、FINALLY(None) 不误删/FINALLY(agent) 正常注销。热装 v0.2.8-hotfix 走 API active、hook intent 已 project 到 HookRegistry（POST_AGENT_BUILD + FINALLY）；实机验收通过：运行中 4/10s 读到 E1 正文、16/23s 读到 E1 自言自语+E2 正文、终态 E1/E2 自言自语+E3 正文（对照修复前全程「无正文可读」）。部署 zip：dist/qwenpaw-plugin-agent-tools-v0.2.8-hotfix.zip。终审两路无缺陷（1 注释语义更正、1 记忆违规已修）
+- **运行中读内存态（作者拍板）**：宿主 QwenPaw **整轮结束才一次性 `save_session_state`**——运行中的会话文件全程为空，recv/context_read 读磁盘必得「无正文可读」。解决=插件 runtime hook（`POST_AGENT_BUILD` 注册 `ctx.agent`、`FINALLY` 注销；`ON_ERROR` 在 CancelledError 会被跳过故不可用）在 `_LIVE[session_id]` 持有运行中 agent；`fetch_normalized_messages` 内存命中优先——`agent.state.model_dump(mode="json")` 包成 `{"agent":{"state":raw}}` 喂 `_from_state_dict`（与磁盘 JSON 同结构，归一化/正文判定零改动），未命中/空结果/异常三路回退磁盘。**关键坑**：FINALLY 在 skip-agent 的 run 传 `ctx.agent=None`（PRE_AGENT_BUILD 短路未 build），必须跳过注销否则误删同 session 正在运行的注册（防线在 `_LiveAgentFinishHook`）。范围=recv + context_read 最新轮（可见区），历史轮（负 idx→history DB）与 export 不受。运行中「正文」是中间态（随新消息落盘，旧正文降级为 monologue），非终态——运行中 read 不可当最终结果。详见知识库《QwenPaw会话落盘时机与内存态读取》。
 
 - **通知分桶**：按唤醒目标四元组独立 flusher，互不阻塞；同父 3s 聚合
 - **task_id 弃用**（决策 8）：官方 task session 与插件簿记平行，不打通（如需混用再评估 resolver 兜底方案）
@@ -87,6 +87,10 @@ agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会�
 - **宿主 API 签名核对**价值极高，但「数据形态漂移」（JSON 字符串列 / row_cap 截断 / 枚举缺值）是签名核对的盲区——复审任务书单列「数据形态」维度
 - **动态实验调试坑**：asyncio.create_task 不能在同步上下文（整体包 async 场景）；flusher 跨两个 asyncio.run 被丢弃（合并场景）；编排型 mock 要自定义 attach 序列；qwenpaw 可导入环境 resolver 会真跑（cwd 无配置 → 判僵尸丢队列）必须 patch；print 管道缓冲 → faulthandler.dump_traceback_later 定位挂死
 - **monkeypatch 同测试内多段 patch 栈序污染** → 拆独立测试；返回气泡文案 ≠ 文件内容（断言读文件）
+
+## 改进历史
+
+- 运行中读内存态落地：两路无上下文复审 + 抽验修假绿测试/零覆盖分支/skip-agent 误删/降级可见性，三轮实机验收（PoC + 热装 + 终审）通过，已发版；决策与知识见上方主题条目，细节见 CHANGELOG 对应版本段
 
 ## 遗留
 
