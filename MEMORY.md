@@ -11,7 +11,7 @@ agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会�
 - 架构与用法：见 `README.md`
 - 版本细节：见 `CHANGELOG.md`（每批次完整记录）
 
-## 当前状态（v0.2.7）
+## 当前状态
 
 - **前端伴生·通知气泡驱动刷新（2026-12-07，原样套用 process-tools v0.8.0）**：决策 19 从「观察后再定」升级为落地。后端 `_push_bubble(agent_id, session_id, text)` 发三行气泡：固定前缀 `[Agent会话通知]` + 摘要行（通知文本里首个非前缀非空行）+ 尾行 `chat_id=<父会话真 UUID>`。**关键语义**：尾行 chat_id 必须是 wake 父会话的 UUID（`find_chat_matches(load_config(), wake_session_id, agent_id)` 反查），绝不能用 `build_notice_text` 里的子会话 `target_chat_id`——前端拿它匹配当前页面 UUID，用子会话必然不刷/误刷；反查失败写 `unknown` + WARNING，不降级 session_id（静默错数据禁令）；`sticky=True`；唤醒 prompt 全文（_submit_turn 的 text）不变，正文/结果不进气泡。前端 `frontend/index.js`（从 process-tools 复制只改标识）：1s 非消费读 `/console/push-messages`、尾行解析、闸1 匹配当前 URL、T1(前端 loading + 官方 `/api/chats/{id}/status`) 双活跃略过、随机等 3~4s、T2(后端活跃且前端不活跃) 才整页 reload（URL 复核 + 单次闸）、3s 超时略过、sessionStorage 去重。与 process-tools 共存时前缀 `[Agent会话通知]` vs `[进程通知]`、去重 key qat vs qpt、SPA 标记 qat vs qpt 全分开。官方无主动刷新 API、方案 A（改宿主+局部刷新）已否定、锁定整页 reload 为唯一手段。**聚合分隔线**（同日）：`utils.AGG_SEPARATOR = "\n\n" + "─"*24 + "\n\n"`（wait 多会话 / notice 聚合共用常量防漂移，与 process-tools 字面一致）；wait 多会话块间用分隔线（单会话不变）；notice `_join_notice_text` 单条直通、多条加 `【Agent会话通知聚合 ×N】\n\n` 头 + 分隔线，气泡摘要随之显示 ×N。详见 DESIGN 决策 19 / CHANGELOG。
 
@@ -72,6 +72,8 @@ agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会�
 - **前缀回访指引**：子 agent 可主动找发起者（设计初衷）——chat_id 反查 + 「这个 chat_id」就近指代；agent_id 保留（作者拍板）；「的子agent会话」标注删除
 - **驱逐区重叠 = 预期语义**（作者拍板）：hist.conversation_history 是全量日志，与可见区重叠符合预期无需除重——docstring 已注记防复审再误报
 - **flusher give_up 精确语义**：仅「空闲→投递→失败→放回队首」计次；running/被抢占不计；成功清零；10 次 → drop + sticky 气泡（队首消息发起者）+ ERROR
+- **运行中读内存态（作者拍板）**：宿主 QwenPaw 整轮结束才一次性 `save_session_state`——运行 30s 的会话文件全程为空，recv/context_read 读磁盘必得「无正文可读」（内部调试线程插桩实测：写盘前 3 次读均 nmsg=0，唯一一次写盘后 0.26s 读立即可见完整轮）。解决=插件 runtime hook（`POST_AGENT_BUILD` 注册 agent、`FINALLY` 注销；`ON_ERROR` 在 CancelledError 会被跳过故不能用）在 `_LIVE[session_id]` 持有运行中 agent；`fetch_normalized_messages` 内存命中优先——`agent.state.model_dump(mode="json")` 包成 `{"agent":{"state":raw}}` 喂 `_from_state_dict`（与磁盘 JSON 同结构，归一化/正文判定零改动），未命中/空结果/异常回退磁盘。范围=recv + context_read 最新轮（可见区），历史轮（负 idx→history DB）与 export 不受。PoC（monkeypatch AgentBuilder.build + fetch）实测运行中 6/14/22/30s 四次读取全 src=MEM、消息 4→4→8→8 增长、D1 随 D2 出现降级为自言自语。落地后两路无上下文复审：测试真实性路抓 1 假绿测试（空结果回退用 {} 被短路，改 context=[] 真触分支）+ 2 零覆盖分支（hook 测试永久 skip→注入 stub+reload 激活、异常回退补测）；代码路抓 MEDIUM-2（FINALLY 在 skip-agent 的 run 传 ctx.agent=None 会无条件删同 session 正在运行的注册→防线移到 _LiveAgentFinishHook：agent None 直接返回）+ MEDIUM-1（内存归一化失败 debug→warning 让降级可见），LOW 两项未采纳（串号概率极低、中间态正文属既有 classify 语义）。静态验证两 hook 可被 HookRegistry 接受、FINALLY(None) 不误删/FINALLY(agent) 正常注销。热装 v0.2.8-hotfix 走 API active、hook intent 已 project 到 HookRegistry（POST_AGENT_BUILD + FINALLY）；实机验收通过：运行中 4/10s 读到 E1 正文、16/23s 读到 E1 自言自语+E2 正文、终态 E1/E2 自言自语+E3 正文（对照修复前全程「无正文可读」）。部署 zip：dist/qwenpaw-plugin-agent-tools-v0.2.8-hotfix.zip。终审两路无缺陷（1 注释语义更正、1 记忆违规已修）
+
 - **通知分桶**：按唤醒目标四元组独立 flusher，互不阻塞；同父 3s 聚合
 - **task_id 弃用**（决策 8）：官方 task session 与插件簿记平行，不打通（如需混用再评估 resolver 兜底方案）
 

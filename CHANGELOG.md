@@ -1,5 +1,15 @@
 # 更新日志
 
+## 0.2.9（2026-12-12）
+
+recv / context_read 运行中读内存态：子 agent 回复途中也能看到实时自言自语。
+
+- **根因**：宿主 QwenPaw 整轮结束才一次性 `save_session_state`，运行中的会话文件全程为空——内部调试线程插桩实测：30s 会话在写盘前 3 次读均 nmsg=0，写盘后 0.26s 读立即见完整 9 条消息。旧版 recv/context_read 读磁盘，运行中必得「无正文可读」。
+- **方案**：新增 runtime hook（`live_agents.py`）——`POST_AGENT_BUILD` 把 `ctx.agent` 按 session_id 注册进 `_LIVE`，`FINALLY` 注销（`ON_ERROR` 在 CancelledError 被跳过故不可用）；`fetch_normalized_messages` 内存命中优先——`agent.state.model_dump(mode="json")` 包成 `{"agent":{"state":raw}}` 喂 `_from_state_dict`（与磁盘 JSON 同结构，归一化与正文/monologue 判定零改动），未命中/空结果/异常三路回退磁盘。范围=recv + context_read 最新轮（可见区）；历史轮（负 idx→history DB）与 export 不受。FINALLY 对 skip-agent 的 `ctx.agent=None` 跳过注销，防误删同 session 正在运行的注册。
+- **验证**：PoC（monkeypatch AgentBuilder.build + fetch）运行中 4 次读取全 src=MEM、消息 4→4→8→8 增长；单测 31 绿；两路无上下文对抗复审 + 抽验——测试路修 1 假绿测试（`{}` 被短路未触空结果回退分支）+ 2 零覆盖分支（hook 测试永久 skip→注入 stub+reload、异常回退补测），代码路修 MEDIUM-2（skip-agent FINALLY 误删）+ MEDIUM-1（降级可见性），LOW 两项未采纳。热装 v0.2.9 走 API active、hook intent 已 project 到 HookRegistry；两路终审（代码+真实 AgentState 端到端非 stub / 端到端实机）全过——运行中 4/10s 读到 E1 正文、16/23s 读到 E1 自言自语+E2 正文、终态 E1/E2 自言自语+E3 正文（对照修复前全程「无正文可读」）。
+- **版本**：0.2.8 → 0.2.9。
+
+
 
 ## 0.2.8（2026-12-07）
 

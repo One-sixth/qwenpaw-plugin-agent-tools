@@ -66,9 +66,12 @@ def _msg_text(message) -> str:
 
 async def fetch_normalized_messages(workspace, session_id: str, user_id: str,
                                     channel: str) -> list:
-    """宿主归一化路径读取会话消息（chats/api.py:876-930 同款）。
+    """读取会话消息并归一化（chats/api.py:876-930 同款归一化路径）。
 
-    返回 List[Message]（qwenpaw.schemas 归一化形态）；无会话/空会话返回 []。
+    内存态优先（运行中实时上下文）：会话正在 run 时宿主力口磁盘为空，
+    改从 live_agents 注册表中取 agent.state（与磁盘 JSON 的 agent.state
+    同结构），复用 _from_state_dict 归一化。未命中 / 解析失败 / 空结果
+    回退磁盘。返回 List[Message]（qwenpaw.schemas 归一化形态）。
     """
     from agentscope.state import AgentState
     from qwenpaw.app.chats.utils import (
@@ -76,6 +79,37 @@ async def fetch_normalized_messages(workspace, session_id: str, user_id: str,
         parse_legacy_memory_state,
     )
 
+    # 内存态优先：命中运行中 agent → agent.state 归一化
+    # 双导入路径：包内相对 / 测试扁平绝对（root 在 sys.path）
+    try:
+        try:
+            from .live_agents import get_agent
+        except ImportError:
+            from live_agents import get_agent
+        agent = await get_agent(session_id)
+    except Exception:  # noqa: BLE001  注册表不可用 → 走磁盘
+        agent = None
+    if agent is not None:
+        try:
+            st = getattr(agent, "state", None)
+            raw = st.model_dump(mode="json") if st is not None else None
+            if isinstance(raw, dict) and raw:
+                msgs = _from_state_dict(
+                    {"agent": {"state": raw}}, session_id,
+                    AgentState, agentscope_msg_to_message,
+                    parse_legacy_memory_state,
+                )
+                if msgs:  # 空结果不算命中，继续走磁盘兜底
+                    return msgs
+        except Exception:  # noqa: BLE001  内存态损坏 → 回退磁盘
+            # warning 级（非 debug）：降级后用户症状与修复前相同（读不到），
+            # 若为宿主结构变化导致必须可见，不能静默吞掉（复审 MEDIUM-1）
+            logger.warning(
+                "内存态归一化失败（session=%s），回退磁盘（运行中读取可能为空）",
+                session_id[:30], exc_info=True,
+            )
+
+    # 回退：磁盘 session 文件
     state = await workspace.session.get_session_state_dict(
         session_id, user_id, channel,
     )

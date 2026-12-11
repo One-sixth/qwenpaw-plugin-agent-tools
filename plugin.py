@@ -131,6 +131,36 @@ class AgentToolsPlugin:
             logger.warning("notice 恢复入口异常（不影响插件激活）",
                            exc_info=True)
 
+        # 运行中 agent 注册表：runtime hook 让 recv/context_read 能读实时
+        # 内存态（宿主力口磁盘为空）。吞异常不外抛，失败仅退化为磁盘读。
+        self._register_live_agent_hooks(context)
+
+    def _register_live_agent_hooks(self, context) -> None:
+        """注册 runtime hook：POST_AGENT_BUILD 注册 agent、FINALLY 注销。
+
+        API 在 PluginApi（context._api 私有面，同 _register_restore_hook）；
+        register_runtime_hook 把 hook 下发到每个 workspace 的 HookRegistry。
+        失败语义分两段：同步 API 不可用（本 try 能捕获）→ 仅日志、功能
+        退化为纯磁盘读；真正投影（startup hook 阶段 apply）失败由宿主
+        _projection_failed 抛 ProjectionError → 激活事务回滚（非本处能吞，
+        终审核实 api.py:_projection_failed）。
+        """
+        api = getattr(context, "_api", None)
+        if api is None:
+            logger.warning("live agent hook 未注册：context._api 不可用")
+            return
+        try:
+            from .live_agents import HOOKS
+            if not HOOKS:
+                logger.warning("live agent hook 未注册：宿主无 runtime hook API")
+                return
+            for hook in HOOKS:
+                api.register_runtime_hook(hook)
+            logger.info("live agent hook 已注册（%d 个）", len(HOOKS))
+        except Exception:  # noqa: BLE001  宿主版本差异 → 静默降级
+            logger.warning("live agent hook 注册失败（退化为磁盘读）",
+                           exc_info=True)
+
     def _register_restore_hook(self, context, failures) -> None:
         """workspace-created 回调：冷启动 chats.json 未就绪时重试恢复。
 
@@ -192,6 +222,12 @@ class AgentToolsPlugin:
 
         if cancelled:
             logger.info("Agent Tools 卸载：已取消 %d 个后台任务", cancelled)
+        # 清空运行中 agent 注册表（否则热重载后残留陈旧实例）
+        try:
+            from .live_agents import clear
+            await clear()
+        except Exception:  # noqa: BLE001
+            logger.debug("live agent 注册表清空失败", exc_info=True)
         manager.reset_manager()
 
 
