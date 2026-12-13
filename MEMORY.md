@@ -89,6 +89,8 @@ agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会�
 - **宿主 API 签名核对**价值极高，但「数据形态漂移」（JSON 字符串列 / row_cap 截断 / 枚举缺值）是签名核对的盲区——复审任务书单列「数据形态」维度
 - **动态实验调试坑**：asyncio.create_task 不能在同步上下文（整体包 async 场景）；flusher 跨两个 asyncio.run 被丢弃（合并场景）；编排型 mock 要自定义 attach 序列；qwenpaw 可导入环境 resolver 会真跑（cwd 无配置 → 判僵尸丢队列）必须 patch；print 管道缓冲 → faulthandler.dump_traceback_later 定位挂死
 - **monkeypatch 同测试内多段 patch 栈序污染** → 拆独立测试；返回气泡文案 ≠ 文件内容（断言读文件）
+- **发布包别用 GitHub 自动 source 包**（v0.2.10 实锤）：source 包会多套 `<repo>-<tag>/` 顶层目录，插件 zip install 要求 zip 根即插件根 → 变坏包（不是安全审核、不是 Zip Slip）。正解=自打好包（git ls-files + zipfile 保留层级）用 `gh release upload <tag> '<zip>#<name>.zip'` 传 asset，`gh release download` 拉回 sha256 + 解包结构验证。详见知识库《GitHub Actions自动化构建发布流水线经验》§5
+
 
 ## 改进历史
 
