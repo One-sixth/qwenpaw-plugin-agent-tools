@@ -267,9 +267,12 @@ agent_tools_list_session() -> text
 （flusher 尚未取走队首）直接提交会超车排队消息，统一入队保 FIFO。send 入口
 见 stop 残留的死结构（cancel_flag=True）→ drop 重建，防消息被 stale flag 静默吞掉。
 
-**④ recv 无正文**：
+**④ recv 无正文 / 状态行**（v0.2.9 recv 增强）：
+recv 返回首段恒为状态行 `（最新轮状态：X条思考，Y条工具调用，Z条自言自语）`（独立段落显示在最前；计数为最新轮块数，工具只数真实 tool_call）。无正文且无自言自语时按目标会话状态（manager 簿记 latest_turn.status）分三种提示：
 ```
-无正文可读：最新一轮尚无正文（可能仍在思考/调用工具）。可稍后 recv 再读、wait 等完成、context_read 读历史轮。
+无正文可读：最新一轮尚无正文（可能仍在思考/调用工具）。可稍后 recv 再读、wait 等完成、context_read 读历史轮。   ← 非终态（running）
+目标会话已正常结束，但无任何自言自语和正文信息。                              ← completed 终态
+目标会话已停止，且无任何自言自语和正文信息，可能已被意外停止。                  ← cancelled/failed 终态
 ```
 
 **⑤ 前台/等待超时**（spawn 前台与 wait 共用句式）：

@@ -11,7 +11,9 @@ import logging
 try:
     from ..manager import (
         QUEUE_LIMIT,
+        STATUS_COMPLETED,
         STATUS_RUNNING,
+        TERMINAL_STATUSES,
         PendingSend,
         TurnRecord,
         SpawnRecord,
@@ -40,7 +42,9 @@ try:
 except ImportError:  # 兼容 pytest 直接以项目根导入
     from manager import (
         QUEUE_LIMIT,
+        STATUS_COMPLETED,
         STATUS_RUNNING,
+        TERMINAL_STATUSES,
         PendingSend,
         TurnRecord,
         SpawnRecord,
@@ -488,22 +492,59 @@ async def _flusher(workspace, target) -> None:
 
 
 async def _do_recv(workspace, target):
-    """读最新一轮全部正文（最终输出 + 自言自语；不含思考与工具调用）。
+    """读最新一轮全部正文（最终输出 + 自言自语）+ 状态行（块计数）。
 
-    正文超 RECV_BODY_LIMIT → 全文落盘调用方 workspace tool_results
-    （QwenPaw 大 tool_result 同款机制），尾部文件指引续读。
+    返回首段恒为「（最新轮状态：X条思考，Y条工具调用，Z条自言自语）」。
+    无正文无自言自语时查目标会话状态：终态 → 提示可能被意外停止；
+    非终态 → 常规 RECV_EMPTY。正文超 RECV_BODY_LIMIT → 全文落盘续读。
     """
     try:
-        body, monologues = await read_latest_turn_sections(workspace, target)
+        result = await read_latest_turn_sections(workspace, target)
     except Exception as exc:  # noqa: BLE001
         return make_error("读取会话", f"会话文件读取失败：{exc!r}")
-    sections = []
+    # 兼容旧二元组 fake（测试 monkeypatch）与三元组真实现
+    if len(result) == 3:
+        body, monologues, stats = result
+    else:
+        body, monologues = result
+        stats = {
+            "think": 0, "tool": 0, "monologue": len(monologues),
+        }
+    status_line = (
+        f"（最新轮状态：{stats.get('think', 0)}条思考，"
+        f"{stats.get('tool', 0)}条工具调用，"
+        f"{stats.get('monologue', 0)}条自言自语）"
+    )
+
+    sections = [status_line]
     if monologues:
         sections.append("—— 自言自语 ——\n" + "\n".join(monologues))
     if body:
         sections.append("—— 最终输出 ——\n" + body)
-    if not sections:
-        return make_success(RECV_EMPTY)
+    if not monologues and not body:
+        # 无任何信息：查终态，区分「还在跑」与「已停止且空白」。
+        # 注意：宿主 task_tracker.get_status 只返回 idle/running，终态在
+        # manager 簿记的 latest_turn.status（wait/notice 同款口径）。
+        status = ""
+        try:
+            record = get_manager().get_record(target.chat_id)
+            if record is not None:
+                status = record.status or ""
+        except Exception:  # noqa: BLE001  取不到状态 → 按非终态处理
+            pass
+        if status in TERMINAL_STATUSES:
+            # completed（正常结束但无正文）不该说"意外停止"，按终态细分措辞
+            if status == STATUS_COMPLETED:
+                sections.append(
+                    "目标会话已正常结束，但无任何自言自语和正文信息。"
+                )
+            else:  # cancelled / failed
+                sections.append(
+                    "目标会话已停止，且无任何自言自语和正文信息，"
+                    "可能已被意外停止。"
+                )
+        else:
+            sections.append(RECV_EMPTY)
     text = f"会话 {target.chat_id} 最新一轮：\n" + "\n\n".join(sections)
     if len(text) <= RECV_BODY_LIMIT:
         return make_success(text)

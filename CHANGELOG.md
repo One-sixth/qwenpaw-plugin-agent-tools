@@ -1,5 +1,19 @@
 # 更新日志
 
+## v0.2.10（2026-12-13）
+
+recv 增强 + 内存态注册表安全修复 + runtime hook 注册位置修复 + 非 console 频道 channel 修复。
+
+- **recv 增强**：返回首段恒为状态行「（最新轮状态：X条思考，Y条工具调用，Z条自言自语）」（独立段落显示在最前；工具只数真实 `tool_call`，避免 tool_call+tool_result 双计翻倍）。无正文且无自言自语时按目标会话状态分三档提示：非终态=原 `RECV_EMPTY`、completed=「已正常结束，但无任何自言自语和正文信息」、cancelled/failed=「可能已被意外停止」。终态取自 manager 簿记 `get_record(chat_id).status = latest_turn.status`（**不是** `task_tracker.get_status`——后者只返回 idle/running，中间版本误用导致终态提示永不触发，自查抓出并修）。`read_latest_turn_sections` 返回值从二元组扩为三元组（带 stats），`_do_recv` 兼容解包 2/3 元组（测试 fake 仍二元组）。schema/plugin.json 描述按作者要求保留原简洁版；DESIGN §3.9④ 同步。
+- **注册表安全最小修复**：`_LIVE` key 从 session_id 单键改为身份四元组 `(agent_id,user_id,session_id,channel)`——PoC 实锤单键会串线（传 B 身份读到 A 的实时内存态）；session_id=`"default"` 哨兵三入口 fail-closed；缺项回落对齐读取侧（user=default/channel=console，复审 HIGH-8：不对称会让内存态静默失效）。两路复审抓 3 条假绿测试（stub 掉 get_agent / 短路掩盖 / 零覆盖 request 提取）均已改成真测试。user 为弱维度（本机 386 会话中 384 console、user 多为 default），不宜作安全边界，真正边界是 agent_id+session_id+祖先链。
+- **runtime hook 注册位置**：从 `_activate` 移到 `register()`。根因=`register_runtime_hook` 登记的 startup hook 在加载事务 fire，`get_startup_hooks()` 返回快照；`_activate`（priority=100 startup hook）晚于本轮迭代，intent 永不投影到 workspace → 热装后 recv 运行中读不到（实机首测失败）。反事实探针实锤：挪回 `_activate` 后 load/reload 都不投影。补投影断言测试发现 TestHost 新建 workspace 由 workspace_created 补投影致假绿，已删，以真机为准。
+- **非 console 频道 spawn**：`SpawnRecord.channel` 从父频道改为固定 `"console"`——实测所有子会话提交到 console channel、宿主存盘到 `sessions/console/`；父频道非 console 时读侧用父频道定位内存 key/磁盘文件会错位读不到。父 wake_channel/request_context 不动，不影响读其他频道父会话（后者走 resolver `spec.channel`）。
+- **日志可见性**：hook 注册/注销失败 `logger.debug`→`warning`（静默降级必须可见）；`session_reader` 两处 `session_id[:30]` 加 `str(... or "")` 对称防御。
+- **打包**：商店上传失败真因 = `Compress-Archive` 压扁子目录致两份 `__init__.py` casefold 重名触发宿主 Zip Slip 拒绝（非安全审核）；改 Python zipfile 逐 `git ls-files` 保留层级后热装通过。
+- **验证**：宿主环境完整测试 219 passed；schema 快照一致；6 组定点突变（含 completed 措辞、channel 固定）验证新测试有牙；四路无上下文全面复审（代码逻辑/测试真实性/宿主契约/仓库卫生）零 HIGH 阻塞；多轮真机验收（运行中 recv/context_read 读实时内存态、状态行计数、三档终态提示、hook 自动投影）通过。
+
+
+
 ## 0.2.9（2026-12-12）
 
 recv / context_read 运行中读内存态：子 agent 回复途中也能看到实时自言自语。

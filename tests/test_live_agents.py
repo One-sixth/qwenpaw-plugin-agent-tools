@@ -28,12 +28,17 @@ async def test_register_get_unregister():
 
     await live_agents.clear()
     agent = object()
-    await live_agents.register("sub-a", agent)
-    assert await live_agents.get_agent("sub-a") is agent
+    await live_agents.register("a", "u", "sub-a", "console", agent)
+    assert await live_agents.get_agent("a", "u", "sub-a", "console") is agent
     assert live_agents.live_count() == 1
 
-    await live_agents.unregister("sub-a")
-    assert await live_agents.get_agent("sub-a") is None
+    # 四元组隔离（串线回归）：session_id 相同但任一身份维度不同 → 查不到
+    assert await live_agents.get_agent("a", "other-u", "sub-a", "console") is None
+    assert await live_agents.get_agent("a", "u", "sub-a", "other-ch") is None
+    assert await live_agents.get_agent("other-a", "u", "sub-a", "console") is None
+
+    await live_agents.unregister("a", "u", "sub-a", "console")
+    assert await live_agents.get_agent("a", "u", "sub-a", "console") is None
     assert live_agents.live_count() == 0
 
 
@@ -44,29 +49,32 @@ async def test_unregister_agent_match_guard():
 
     await live_agents.clear()
     a1, a2 = object(), object()
-    await live_agents.register("sub-a", a1)
-    await live_agents.unregister("sub-a", a2)  # 实例不符 → 不删
-    assert await live_agents.get_agent("sub-a") is a1
-    await live_agents.unregister("sub-a", a1)  # 匹配 → 删
-    assert await live_agents.get_agent("sub-a") is None
+    await live_agents.register("a", "u", "sub-a", "console", a1)
+    await live_agents.unregister("a", "u", "sub-a", "console", a2)  # 实例不符 → 不删
+    assert await live_agents.get_agent("a", "u", "sub-a", "console") is a1
+    await live_agents.unregister("a", "u", "sub-a", "console", a1)  # 匹配 → 删
+    assert await live_agents.get_agent("a", "u", "sub-a", "console") is None
 
 
 @pytest.mark.asyncio
-async def test_register_empty_ignored():
+async def test_register_empty_and_sentinel_ignored():
+    """空 session / 'default' 哨兵 / 空 agent 一律不进注册表（fail-closed）。"""
     import live_agents
 
     await live_agents.clear()
-    await live_agents.register("", object())
-    await live_agents.register("sub-a", None)
+    await live_agents.register("a", "u", "", "console", object())
+    await live_agents.register("a", "u", "sub-a", "console", None)
+    await live_agents.register("a", "u", "default", "console", object())
     assert live_agents.live_count() == 0
+    assert await live_agents.get_agent("a", "u", "default", "console") is None
 
 
 @pytest.mark.asyncio
 async def test_clear():
     import live_agents
 
-    await live_agents.register("sub-a", object())
-    await live_agents.register("sub-b", object())
+    await live_agents.register("a", "u", "sub-a", "console", object())
+    await live_agents.register("a", "u", "sub-b", "console", object())
     await live_agents.clear()
     assert live_agents.live_count() == 0
 
@@ -119,15 +127,20 @@ async def test_hooks_register_and_unregister(monkeypatch):
             build_hook, finish_hook = live_agents.HOOKS
 
             class Ctx:
+                agent_id = "a"
                 session_id = "sub-hook"
                 agent = object()
+                # 填真实 user/channel：_ctx_identity 的提取逻辑必须被覆盖
+                request = types.SimpleNamespace(user_id="u-real", channel="ch-real")
 
             assert build_hook.phase == "POST_AGENT_BUILD"
             assert finish_hook.phase == "FINALLY"
             await build_hook.run(Ctx())
-            assert await live_agents.get_agent("sub-hook") is Ctx.agent
+            key = ("a", "u-real", "sub-hook", "ch-real")
+            assert await live_agents.get_agent(*key) is Ctx.agent
+            assert await live_agents.get_agent("a", "wrong-u", "sub-hook", "ch-real") is None
             await finish_hook.run(Ctx())
-            assert await live_agents.get_agent("sub-hook") is None
+            assert await live_agents.get_agent(*key) is None
         # reload 回真实环境（HOOKS=()），避免污染其他测试
         importlib.reload(live_agents)
         return
@@ -136,13 +149,17 @@ async def test_hooks_register_and_unregister(monkeypatch):
     build_hook, finish_hook = live_agents.HOOKS
 
     class Ctx:
+        agent_id = "a"
         session_id = "sub-hook"
         agent = object()
+        request = types.SimpleNamespace(user_id="u-real", channel="ch-real")
 
     await build_hook.run(Ctx())
-    assert await live_agents.get_agent("sub-hook") is Ctx.agent
+    key = ("a", "u-real", "sub-hook", "ch-real")
+    assert await live_agents.get_agent(*key) is Ctx.agent
+    assert await live_agents.get_agent("a", "wrong-u", "sub-hook", "ch-real") is None
     await finish_hook.run(Ctx())
-    assert await live_agents.get_agent("sub-hook") is None
+    assert await live_agents.get_agent(*key) is None
 
 
 # ── 归一化 stub（代替真实 agentscope / qwenpaw.app.chats.utils） ──
@@ -260,7 +277,7 @@ async def test_fetch_memory_hit_wins_over_disk(monkeypatch):
     agent = _FakeAgent(_state_dict("实时回答X"))
     ws = _FakeWorkspace(_state_dict("磁盘旧内容"))
 
-    async def fake_get(sid):
+    async def fake_get(agent_id, user_id, sid, channel):
         return agent if sid == "sub-mem" else None
 
     monkeypatch.setattr(live_agents, "get_agent", fake_get)
@@ -281,7 +298,7 @@ async def test_fetch_disk_fallback_when_no_agent(monkeypatch):
 
     ws = _FakeWorkspace(_state_dict("磁盘内容"))
 
-    async def fake_get(sid):
+    async def fake_get(agent_id, user_id, sid, channel):
         return None
 
     monkeypatch.setattr(live_agents, "get_agent", fake_get)
@@ -304,7 +321,7 @@ async def test_fetch_memory_empty_falls_back_to_disk(monkeypatch):
     empty_agent = _FakeAgent({"session_id": "x", "context": []})
     ws = _FakeWorkspace(_state_dict("磁盘兜底"))
 
-    async def fake_get(sid):
+    async def fake_get(agent_id, user_id, sid, channel):
         return empty_agent
 
     monkeypatch.setattr(live_agents, "get_agent", fake_get)
@@ -324,7 +341,7 @@ async def test_fetch_get_agent_error_falls_back_to_disk(monkeypatch):
 
     ws = _FakeWorkspace(_state_dict("磁盘兜底2"))
 
-    async def boom(sid):
+    async def boom(agent_id, user_id, sid, channel):
         raise RuntimeError("registry broken")
 
     monkeypatch.setattr(live_agents, "get_agent", boom)
@@ -350,7 +367,7 @@ async def test_fetch_memory_model_dump_error_falls_back(monkeypatch):
 
     ws = _FakeWorkspace(_state_dict("磁盘兜底3"))
 
-    async def fake_get(sid):
+    async def fake_get(agent_id, user_id, sid, channel):
         return _BrokenAgent()
 
     monkeypatch.setattr(live_agents, "get_agent", fake_get)
@@ -403,13 +420,98 @@ async def test_finish_hook_none_agent_does_not_unregister(monkeypatch):
 async def _run_skip_assertion(la):
     await la.clear()
     live_agent = object()
-    await la.register("sub-skip", live_agent)
+    await la.register("a", "u-real", "sub-skip", "ch-real", live_agent)
     finish_hook = la.HOOKS[1]
 
     class SkipCtx:
+        agent_id = "a"
         session_id = "sub-skip"
         agent = None  # skip-agent 的 run 未 build
+        request = types.SimpleNamespace(user_id="u-real", channel="ch-real")
 
     await finish_hook.run(SkipCtx())
-    assert await la.get_agent("sub-skip") is live_agent  # 未被误删
+    # 未被误删（同身份）；且身份不同的查询本就查不到
+    assert await la.get_agent("a", "u-real", "sub-skip", "ch-real") is live_agent
+    assert await la.get_agent("a", "other", "sub-skip", "ch-real") is None
 
+@pytest.mark.asyncio
+async def test_fetch_identity_mismatch_falls_back_to_disk():
+    """串线回归：真实注册表 + 跨身份读取 → 不读 A 的内存态。
+
+    不 patch get_agent（复审 HIGH 假绿修复）：若 _LIVE 退回 session_id
+    单键，本用例必 RED——会读到 A 的机密内存态。
+    """
+    import live_agents
+    import session_reader
+
+    await live_agents.clear()
+    agent_a = _FakeAgent(_state_dict("A的机密内存态"))
+    await live_agents.register("a", "u", "sub-x", "console", agent_a)
+
+    ws = _FakeWorkspace(_state_dict("B的磁盘内容"))
+    ws.agent_id = "a"
+
+    with _stub_normalization_deps():
+        msgs = await session_reader.fetch_normalized_messages(
+            ws, "sub-x", "other-u", "console")   # user 不匹配
+    texts = _texts(msgs)
+    assert "A的机密内存态" not in texts
+    assert "B的磁盘内容" in texts
+    assert ws.session.calls == 1
+    await live_agents.clear()
+
+
+@pytest.mark.asyncio
+async def test_fetch_default_session_never_hits_memory():
+    """'default' 哨兵 session 永不命中内存态（全局共享槽堵死）。
+
+    双重闸门：register 拒绝 + get_agent 拒绝（后者直接注入 _LIVE 验证，
+    复审 MEDIUM 假绿修复——单删 get_agent 守卫必 RED）。
+    """
+    import live_agents
+    import session_reader
+
+    await live_agents.clear()
+    await live_agents.register("a", "u", "default", "console",
+                               _FakeAgent(_state_dict("不该被读到")))
+    assert live_agents.live_count() == 0  # 闸门一：register 拒绝
+
+    # 绕过 register 直接塞哨兵键，get_agent 仍须拒绝
+    live_agents._LIVE[("a", "u", "default", "console")] = _FakeAgent(
+        _state_dict("不该被读到2"))
+    assert await live_agents.get_agent("a", "u", "default", "console") is None
+
+    ws = _FakeWorkspace(_state_dict("磁盘兜底"))
+    ws.agent_id = "a"
+    with _stub_normalization_deps():
+        msgs = await session_reader.fetch_normalized_messages(
+            ws, "default", "u", "console")
+    assert "磁盘兜底" in _texts(msgs)
+    assert ws.session.calls == 1
+    await live_agents.clear()
+def test_ctx_identity_defaults_match_reader_sentinels():
+    """复审 HIGH-8：缺项回落必须与读取侧 default/console 同哨兵。
+
+    宿主 AgentRequest 常无 channel 字段；若注册侧回落 "" 而读取侧
+    current_channel() 回落 "console"，四元组恒不匹配 → 内存态静默失效。
+    """
+    import live_agents
+
+    acct = types.ModuleType("qwenpaw.app.agent_context")
+    acct.get_current_user_id = lambda: None
+    acct.get_current_channel = lambda: None
+    qwenpaw = sys.modules.get("qwenpaw") or types.ModuleType("qwenpaw")
+    app = sys.modules.get("qwenpaw.app") or types.ModuleType("qwenpaw.app")
+    with patch.dict(sys.modules, {
+        "qwenpaw": qwenpaw,
+        "qwenpaw.app": app,
+        "qwenpaw.app.agent_context": acct,
+    }):
+        class Ctx:
+            agent_id = "a"
+            session_id = "sub-defaults"
+            agent = object()
+            request = types.SimpleNamespace()  # 无 user_id / channel
+
+        assert live_agents._ctx_identity(Ctx()) == (
+            "a", "default", "sub-defaults", "console")

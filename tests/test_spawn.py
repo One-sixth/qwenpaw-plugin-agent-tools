@@ -120,6 +120,8 @@ def test_spawn_success_bookkeeping(monkeypatch):
     assert record is not None
     assert record.agent_id == "default"
     assert record.depth == 1
+    # 子会话提交/存盘恒在 console（即使父频道非 console）
+    assert record.channel == "console"
     assert record.parent == ("default", "default")
     assert len(record.turns) == 1
     # 回合状态：running（消费者未跑）或 completed（测试 asyncio.run 收尾
@@ -157,3 +159,25 @@ def test_spawn_foreground_complete(monkeypatch):
     text = _chunk_text(chunk)
     # 前台完成返回 wait_for_terminal 终态文本（无 CHAT_ID 头）
     assert "completed" in text, text
+
+
+def test_spawn_record_channel_always_console(monkeypatch):
+    """父频道非 console（wechat）时，子会话 SpawnRecord.channel 仍为 console。
+
+    根因：_submit_turn 把子会话提交到 console channel，宿主据此存盘到
+    sessions/console/；若簿记记父频道，读侧用 record.channel 定位就错位。
+    本测试把父频道改成 wechat——回退该修复必红。
+    """
+    from tools.spawn import agent_tools_spawn
+
+    submitted = _patch(monkeypatch)
+    monkeypatch.setattr(spawn_mod, "_current_channel_safe", lambda: "wechat")
+    asyncio.run(agent_tools_spawn(task="非console父频道子会话"))
+
+    mgr = get_manager()
+    record = mgr.get_record("chat-new")
+    assert record is not None
+    assert record.channel == "console"
+    # request_context 仍传递父会话上下文（父频道在降级分支显式带 channel）
+    rc = submitted["kw"].get("request_context") or {}
+    assert rc

@@ -158,10 +158,15 @@ async def agent_tools_spawn(
         return make_error("spawn 子会话", "目标会话意外忙碌（碰撞？），重试即可")
 
     # ── 簿记 + 活跃表 ──
+    # channel 固定 "console"（v0.2.9 hotfix）：_submit_turn 把子会话提交到
+    # console channel，宿主据此存盘到 sessions/console/；若这里记父频道
+    # （非 console 时），读侧 fetch_normalized_messages/session_reader 用
+    # record.channel 定位文件/内存 key 就会不匹配 → 读不到。父会话上下文
+    # 仍随 request_context 传递，本处只纠正子会话归属的 channel。
     turn = TurnRecord()
     record = SpawnRecord(
         agent_id=target_agent_id, session_id=sub_session_id, user_id=user_id,
-        channel=channel, chat_id=result.chat_id,
+        channel="console", chat_id=result.chat_id,
         depth=depth,
         parent=(parent_agent_id, session_id) if session_id else None,
         spawn_request_context=request_context, turns=[turn],

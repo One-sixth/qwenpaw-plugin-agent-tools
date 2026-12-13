@@ -80,13 +80,17 @@ async def fetch_normalized_messages(workspace, session_id: str, user_id: str,
     )
 
     # 内存态优先：命中运行中 agent → agent.state 归一化
+    # 四元组身份键（与注册侧 HookContext 同口径）：workspace 自带 agent_id，
+    # user_id/channel 由调用方传入；get_agent 内部对 session_id="default"
+    # 哨兵 fail-closed 返回 None → 自然回退磁盘。
     # 双导入路径：包内相对 / 测试扁平绝对（root 在 sys.path）
     try:
         try:
             from .live_agents import get_agent
         except ImportError:
             from live_agents import get_agent
-        agent = await get_agent(session_id)
+        agent_id = str(getattr(workspace, "agent_id", "") or "")
+        agent = await get_agent(agent_id, user_id, session_id, channel)
     except Exception:  # noqa: BLE001  注册表不可用 → 走磁盘
         agent = None
     if agent is not None:
@@ -106,7 +110,7 @@ async def fetch_normalized_messages(workspace, session_id: str, user_id: str,
             # 若为宿主结构变化导致必须可见，不能静默吞掉（复审 MEDIUM-1）
             logger.warning(
                 "内存态归一化失败（session=%s），回退磁盘（运行中读取可能为空）",
-                session_id[:30], exc_info=True,
+                str(session_id or "")[:30], exc_info=True,
             )
 
     # 回退：磁盘 session 文件
@@ -134,7 +138,7 @@ def _from_state_dict(state, session_id, AgentState,
         except Exception:  # noqa: BLE001
             logger.debug(
                 "AgentState 解析失败（session=%s），回退 legacy",
-                session_id[:30], exc_info=True,
+                str(session_id or "")[:30], exc_info=True,
             )
     if not memories:
         memory_raw = agent_raw.get("memory", {}) if isinstance(agent_raw, dict) else {}
@@ -249,18 +253,28 @@ async def read_latest_turn_body(workspace, record) -> str:
 
 
 async def read_latest_turn_sections(workspace, record):
-    """最新一轮的 (正文, 自言自语列表)（communicate recv 用）。
+    """最新一轮的 (正文, 自言自语列表, 块计数)（communicate recv 用）。
 
     正文 = 轮内最后一条带 text 的 assistant 消息；自言自语 = 该轮更早
-    assistant 消息的 text 块（按时间序）。无会话返回 ("", [])。
+    assistant 消息的 text 块（按时间序）。
+    块计数 stats = {"think": N, "tool": N, "monologue": N}（最新轮各块数，
+    供 recv 状态行显示）。无会话返回 ("", [], 全零 stats)。
     """
     messages = await fetch_normalized_messages(
         workspace, record.session_id, record.user_id, record.channel,
     )
     turns = classify_messages(messages)
+    stats = {"think": 0, "tool": 0, "monologue": 0}
     if not turns:
-        return "", []
+        return "", [], stats
     last = turns[-1]
     body = last.body_text
     monologues = [b.text for b in last.blocks if b.kind == "monologue"]
-    return body, monologues
+    stats = {
+        "think": sum(1 for b in last.blocks if b.kind == "think"),
+        # 只数 tool_call（真实调用次数）；tool_result 是同一调用的返回，
+        # 二者真数据恒 1:1，双计会把 42 次调用显示成 84 条。
+        "tool": sum(1 for b in last.blocks if b.kind == "tool_call"),
+        "monologue": len(monologues),
+    }
+    return body, monologues, stats

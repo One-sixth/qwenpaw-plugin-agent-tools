@@ -300,8 +300,8 @@ def test_recv_truncated_saves_full_body(monkeypatch, tmp_path):
     text = _chunk_text(chunk)
     assert "<<<TRUNCATED>>>" in text
     assert "tool_results" in text
-    # 全文 3 行（标题 / 分节头 / 正文），切点落在正文行
-    assert "从第 3 行开始续读" in text
+    # 全文 5 行（标题 / 状态行 / 空行 / 分节头 / 正文），切点落在正文行
+    assert "从第 5 行开始续读" in text
     files = list((tmp_path / "tool_results").glob("agent-tools-*.txt"))
     assert len(files) == 1
     saved = files[0].read_text(encoding="utf-8")
@@ -319,3 +319,74 @@ def test_recv_short_body_untouched(monkeypatch):
     chunk = asyncio.run(comm_mod._do_recv(object(), target))
     text = _chunk_text(chunk)
     assert "短正文" in text and "<<<TRUNCATED>>>" not in text
+
+
+def test_recv_status_line_first(monkeypatch):
+    """recv 首段恒为状态行，块计数来自 read_latest_turn_sections 的 stats。"""
+    import tools.communicate as comm_mod
+
+    async def _fake_read(ws, tgt):
+        return "正文", ["自言自语1"], {"think": 2, "tool": 3, "monologue": 1}
+
+    monkeypatch.setattr(comm_mod, "read_latest_turn_sections", _fake_read)
+    target = type("T", (), {"chat_id": "chat-status"})()
+    text = _chunk_text(asyncio.run(comm_mod._do_recv(object(), target)))
+    lines = text.splitlines()
+    # 标题行之后紧跟状态行
+    assert "（最新轮状态：2条思考，3条工具调用，1条自言自语）" in lines[1]
+    assert "—— 自言自语 ——" in text and "—— 最终输出 ——" in text
+
+
+def test_recv_terminal_empty_hint(monkeypatch):
+    """无正文无自言自语 + 终态 → 提示可能被意外停止（非 RECV_EMPTY）。"""
+    import tools.communicate as comm_mod
+
+    async def _fake_read(ws, tgt):
+        return "", [], {"think": 0, "tool": 0, "monologue": 0}
+
+    monkeypatch.setattr(comm_mod, "read_latest_turn_sections", _fake_read)
+
+    # 终态来自 manager 簿记 latest_turn.status（非 tracker.get_status）
+    rec = type("R", (), {"status": "cancelled"})()
+    mgr = type("M", (), {"get_record": lambda self, cid: rec})()
+    monkeypatch.setattr(comm_mod, "get_manager", lambda: mgr)
+    target = type("T", (), {"chat_id": "chat-dead"})()
+    text = _chunk_text(asyncio.run(comm_mod._do_recv(object(), target)))
+    assert "目标会话已停止，且无任何自言自语和正文信息" in text
+    assert "可能已被意外停止" in text
+    assert "无正文可读" not in text
+
+
+def test_recv_running_empty_keeps_regular_hint(monkeypatch):
+    """无正文无自言自语 + 非终态 → 常规 RECV_EMPTY。"""
+    import tools.communicate as comm_mod
+
+    async def _fake_read(ws, tgt):
+        return "", [], {"think": 0, "tool": 0, "monologue": 0}
+
+    monkeypatch.setattr(comm_mod, "read_latest_turn_sections", _fake_read)
+
+    # 非终态（running）来自 manager 簿记
+    rec = type("R", (), {"status": "running"})()
+    mgr = type("M", (), {"get_record": lambda self, cid: rec})()
+    monkeypatch.setattr(comm_mod, "get_manager", lambda: mgr)
+    target = type("T", (), {"chat_id": "chat-alive"})()
+    text = _chunk_text(asyncio.run(comm_mod._do_recv(object(), target)))
+    assert "无正文可读" in text
+
+
+def test_recv_completed_empty_says_normal_end(monkeypatch):
+    """completed 终态且空白 → "已正常结束"，不说"意外停止"（措辞按终态细分）。"""
+    import tools.communicate as comm_mod
+
+    async def _fake_read(ws, tgt):
+        return "", [], {"think": 0, "tool": 0, "monologue": 0}
+
+    monkeypatch.setattr(comm_mod, "read_latest_turn_sections", _fake_read)
+    rec = type("R", (), {"status": "completed"})()
+    mgr = type("M", (), {"get_record": lambda self, cid: rec})()
+    monkeypatch.setattr(comm_mod, "get_manager", lambda: mgr)
+    target = type("T", (), {"chat_id": "chat-done-empty"})()
+    text = _chunk_text(asyncio.run(comm_mod._do_recv(object(), target)))
+    assert "已正常结束" in text
+    assert "意外停止" not in text

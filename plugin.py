@@ -101,6 +101,13 @@ class AgentToolsPlugin:
                 icon=icon,
             ))
 
+        # runtime hook 必须在 register 阶段注册（v0.2.9 hotfix）：
+        # register_runtime_hook 会 schedule 一个 startup hook（projector.project），
+        # 而 startup hooks 在加载事务里 fire。若放到 _activate（晚于加载事务），
+        # intent 创建时 startup 已 fire 过 → 永不投影到 workspace（热装实测踩坑）。
+        # 这不是 resources 操作，不受"资源必须在 on_activate"契约约束。
+        self._register_live_agent_hooks(context)
+
         # ── 激活回调：资源创建必须在 on_activate（SDK 生命周期契约，
         #    register 仅声明——register 里碰 resources 会 ResourceError） ──
         context.on_activate(self._activate)
@@ -131,9 +138,7 @@ class AgentToolsPlugin:
             logger.warning("notice 恢复入口异常（不影响插件激活）",
                            exc_info=True)
 
-        # 运行中 agent 注册表：runtime hook 让 recv/context_read 能读实时
-        # 内存态（宿主力口磁盘为空）。吞异常不外抛，失败仅退化为磁盘读。
-        self._register_live_agent_hooks(context)
+        # 运行中 agent 注册表 hook 已在 register 阶段注册（见 register）
 
     def _register_live_agent_hooks(self, context) -> None:
         """注册 runtime hook：POST_AGENT_BUILD 注册 agent、FINALLY 注销。

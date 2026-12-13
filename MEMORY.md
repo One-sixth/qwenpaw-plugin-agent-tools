@@ -13,6 +13,8 @@ agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会�
 
 ## 当前状态
 
+- **v0.2.9 后续 hotfix（2026-12-13，三批合一）**：① **recv 增强**——返回首段恒为状态行「（最新轮状态：X条思考，Y条工具调用，Z条自言自语）」（独立段落最前；工具只数真实 `tool_call`，避免与 tool_result 双计翻倍），无正文且无自言自语时按 manager 簿记 `latest_turn.status` 分三档提示：非终态=原 RECV_EMPTY、completed=「已正常结束但无正文」、cancelled/failed=「可能已被意外停止」；schema 描述按作者要求保留原简洁版（不写状态行）。② **安全最小修复**——`_LIVE` 注册表 key 从 session_id 单键改为 `(agent_id,user_id,session_id,channel)` 四元组（PoC 坐实单键会串线：传 B 身份读到 A 的实时内存态），session_id=`"default"` 哨兵 fail-closed，缺项回落对齐读取侧（user=default / channel=console）；两路复审抓 3 条假绿 + HIGH-8（回落不对称致内存态静默失效）均已修。③ **hook 注册位置**——从 `_activate` 移到 `register()`：`register_runtime_hook` 的 startup hook 在加载事务 fire，`_activate` 晚一步使 intent 永不投影到 workspace（实机+反事实实锤）。④ **非 console 频道 spawn**——`SpawnRecord.channel` 固定 `"console"`（子会话提交/存盘恒在 `sessions/console/`，父 wake_channel/request_context 不动）。DESIGN §3.9④ 已同步状态行/三档提示；四路全面复审零 HIGH（历史 `<用户主目录>` 路径按作者裁定不算泄露、不处置），11 组定点突变全 RED 零假绿。详见 CHANGELOG + 知识库《QwenPaw会话落盘时机与内存态读取》。
+
 - **前端伴生·通知气泡驱动刷新（2026-12-07，原样套用 process-tools v0.8.0）**：决策 19 从「观察后再定」升级为落地。后端 `_push_bubble(agent_id, session_id, text)` 发三行气泡：固定前缀 `[Agent会话通知]` + 摘要行（通知文本里首个非前缀非空行）+ 尾行 `chat_id=<父会话真 UUID>`。**关键语义**：尾行 chat_id 必须是 wake 父会话的 UUID（`find_chat_matches(load_config(), wake_session_id, agent_id)` 反查），绝不能用 `build_notice_text` 里的子会话 `target_chat_id`——前端拿它匹配当前页面 UUID，用子会话必然不刷/误刷；反查失败写 `unknown` + WARNING，不降级 session_id（静默错数据禁令）；`sticky=True`；唤醒 prompt 全文（_submit_turn 的 text）不变，正文/结果不进气泡。前端 `frontend/index.js`（从 process-tools 复制只改标识）：1s 非消费读 `/console/push-messages`、尾行解析、闸1 匹配当前 URL、T1(前端 loading + 官方 `/api/chats/{id}/status`) 双活跃略过、随机等 3~4s、T2(后端活跃且前端不活跃) 才整页 reload（URL 复核 + 单次闸）、3s 超时略过、sessionStorage 去重。与 process-tools 共存时前缀 `[Agent会话通知]` vs `[进程通知]`、去重 key qat vs qpt、SPA 标记 qat vs qpt 全分开。官方无主动刷新 API、方案 A（改宿主+局部刷新）已否定、锁定整页 reload 为唯一手段。**聚合分隔线**（同日）：`utils.AGG_SEPARATOR = "\n\n" + "─"*24 + "\n\n"`（wait 多会话 / notice 聚合共用常量防漂移，与 process-tools 字面一致）；wait 多会话块间用分隔线（单会话不变）；notice `_join_notice_text` 单条直通、多条加 `【Agent会话通知聚合 ×N】\n\n` 头 + 分隔线，气泡摘要随之显示 ×N。详见 DESIGN 决策 19 / CHANGELOG。
 
 - **notice 机制重构（v0.2.7，2026-12-05，未发布）**：注册关系持久到 `chat.meta["agent_tools"]["notice"]`（read-modify-write 保留 spawn 兄弟键）+ 重启恢复（`plugin._activate` 扫盘吞异常 + workspace hook 重试）+ 共享轮询器（per-agent 分组 `list_active_tasks()`，替代 N 个 watch_task）+ 幂等闸按 `turn_id`（`TurnRecord.started_at`，每轮一条/每轮都通知）；idle 允许注册、统一 completed、workspace 忙等、三条移除出口（TTL 不删）；`on_turn_finished` 扩展 `turn_id=None` 兼容旧调用；四路复审后补主会话删除出口、spawn 侧 RMW、5 个假绿测试改真测试、轮询器 watchdog/flusher 兜底/恢复 hook 挂轮询器等，pytest 188 全绿；spawn 成功提示加 send action 引导；方案 `NOTICE_REDESIGN.md` v6（六轮复审收敛）；`git diff --name-only` 守住 communicate.py/schemas.py 零改动（挂起任务 new/compact 未碰）。基线问题调查（级联停止，不碰）：宿主 `/console/chat/stop` 按 root 身份 force cancel 子 agent tool call（console.py:576 + _coordinator.py:469），作者自行决定发 issue 或绕过。
@@ -72,7 +74,7 @@ agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会�
 - **前缀回访指引**：子 agent 可主动找发起者（设计初衷）——chat_id 反查 + 「这个 chat_id」就近指代；agent_id 保留（作者拍板）；「的子agent会话」标注删除
 - **驱逐区重叠 = 预期语义**（作者拍板）：hist.conversation_history 是全量日志，与可见区重叠符合预期无需除重——docstring 已注记防复审再误报
 - **flusher give_up 精确语义**：仅「空闲→投递→失败→放回队首」计次；running/被抢占不计；成功清零；10 次 → drop + sticky 气泡（队首消息发起者）+ ERROR
-- **运行中读内存态（作者拍板）**：宿主 QwenPaw **整轮结束才一次性 `save_session_state`**——运行中的会话文件全程为空，recv/context_read 读磁盘必得「无正文可读」。解决=插件 runtime hook（`POST_AGENT_BUILD` 注册 `ctx.agent`、`FINALLY` 注销；`ON_ERROR` 在 CancelledError 会被跳过故不可用）在 `_LIVE[session_id]` 持有运行中 agent；`fetch_normalized_messages` 内存命中优先——`agent.state.model_dump(mode="json")` 包成 `{"agent":{"state":raw}}` 喂 `_from_state_dict`（与磁盘 JSON 同结构，归一化/正文判定零改动），未命中/空结果/异常三路回退磁盘。**关键坑**：FINALLY 在 skip-agent 的 run 传 `ctx.agent=None`（PRE_AGENT_BUILD 短路未 build），必须跳过注销否则误删同 session 正在运行的注册（防线在 `_LiveAgentFinishHook`）。范围=recv + context_read 最新轮（可见区），历史轮（负 idx→history DB）与 export 不受。运行中「正文」是中间态（随新消息落盘，旧正文降级为 monologue），非终态——运行中 read 不可当最终结果。详见知识库《QwenPaw会话落盘时机与内存态读取》。
+- **运行中读内存态（作者拍板）**：宿主 QwenPaw **整轮结束才一次性 `save_session_state`**——运行中的会话文件全程为空，recv/context_read 读磁盘必得「无正文可读」。解决=插件 runtime hook（`POST_AGENT_BUILD` 注册 `ctx.agent`、`FINALLY` 注销；`ON_ERROR` 在 CancelledError 会被跳过故不可用）在 `_LIVE`（身份四元组 key，详见本节末尾补强）持有运行中 agent；`fetch_normalized_messages` 内存命中优先——`agent.state.model_dump(mode="json")` 包成 `{"agent":{"state":raw}}` 喂 `_from_state_dict`（与磁盘 JSON 同结构，归一化/正文判定零改动），未命中/空结果/异常三路回退磁盘。**关键坑**：FINALLY 在 skip-agent 的 run 传 `ctx.agent=None`（PRE_AGENT_BUILD 短路未 build），必须跳过注销否则误删同 session 正在运行的注册（防线在 `_LiveAgentFinishHook`）。范围=recv + context_read 最新轮（可见区），历史轮（负 idx→history DB）与 export 不受。运行中「正文」是中间态（随新消息落盘，旧正文降级为 monologue），非终态——运行中 read 不可当最终结果。**2026-12-13 补强**：①注册表 key 为身份四元组 `(agent_id,user_id,session_id,channel)`（非 session_id 单键——单键串线），缺项回落对齐读取侧、`default` 哨兵 fail-closed；②hook 注册必须在 `register()` 阶段（非 `_activate`）——startup hook 快照机制下晚注册永不投影；③recv 首段状态行 + 按终态分三档空白提示（见本文件「当前状态」hotfix 条）。详见知识库《QwenPaw会话落盘时机与内存态读取》。
 
 - **通知分桶**：按唤醒目标四元组独立 flusher，互不阻塞；同父 3s 聚合
 - **task_id 弃用**（决策 8）：官方 task session 与插件簿记平行，不打通（如需混用再评估 resolver 兜底方案）
@@ -91,6 +93,7 @@ agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会�
 ## 改进历史
 
 - 运行中读内存态落地：两路无上下文复审 + 抽验修假绿测试/零覆盖分支/skip-agent 误删/降级可见性，三轮实机验收（PoC + 热装 + 终审）通过，已发版；决策与知识见上方主题条目，细节见 CHANGELOG 对应版本段
+- v0.2.9 后续 hotfix（recv 增强 + 安全四元组 + hook 注册位置 + 非 console channel）：四路全面复审 + 抽验修假绿/口径误导，多轮实机验收；决策见「当前状态」hotfix 条与「设计决策要点」，知识见知识库两篇，细节见本日 session 笔记 `memory/2026-12-13/agent-tools-recv-context-read-security.md`
 
 ## 遗留
 
@@ -98,3 +101,6 @@ agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会�
 - M3：session_reader media 分支为死代码——保留作防御，暂不重构（L1 选项：实现 [media] 占位标注或删分支，未拍板）
 - 前端伴生（notice 唤醒后 WebUI 自动刷新）一期不做（设计决策 19），实际使用后观察再定
 - list_session 是否显示短 id 列——可选优化，未拍板
+- 历史提交含 `<用户主目录>\...` 硬编码路径（7 个 commit 已在公开远程）——作者 2026-12-13 裁定「该用户名不算泄露，不处置」；工作树测试已改 tempfile，历史不洗
+- 版本号已定 0.2.10（v0.2.9 tag/release 已存在，无法沿用；不删旧 release，升版）
+- 公开 `register_hook(HookSpec)` 无法替代私有 runtime hook——SDK 公开 HookContext 仅 workspace_id/session_id/error 三字段，无 agent 实例，拿不到 `agent.state`；保留 `context._api` 私有面注册（带来的 private-import/context error 是能力边界必然代价）
