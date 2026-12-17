@@ -87,6 +87,53 @@ def _chat_name(text: str) -> str:
     return first[:60] or "New Chat"
 
 
+# ── Windows 文件占用竞态重试（调用侧治标，上游根因见 issue） ───
+
+# 退避节奏对齐宿主 io_utils._replace_with_windows_retry（0.05/0.10）。
+# get_or_create_chat 幂等：同样 session_id 返回既有 chat，重试不重复建会话。
+PERMISSION_RETRY_DELAYS = (0.05, 0.10)
+
+
+def _is_file_contention(exc: BaseException) -> bool:
+    """只认文件占用类 PermissionError。
+
+    Windows 上 PermissionError 的 errno 几乎恒为 13（只读介质、ACL 永久
+    拒绝也映射到 13），故有 winerror 时以 winerror 5/32/33 为准；仅当异常
+    是显式构造、没有 winerror 时（如用户报错 repr 的两参数形态）才按
+    errno 13 兜底，避免永久错误也被白白退避重试。
+    """
+    if not isinstance(exc, PermissionError):
+        return False
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        return winerror in (5, 32, 33)
+    return getattr(exc, "errno", None) == 13
+
+
+async def _get_or_create_chat_with_retry(chat_manager, *args, **kwargs):
+    """get_or_create_chat 遇 Windows 文件占用竞态时短退避重试。
+
+    新版本 QwenPaw 把 chat 元数据落在每 workspace 一份的 chats.json，
+    每次 CRUD 都整文件 os.replace；Windows 上原子替换瞬间目标文件若被
+    杀软/索引器/其他句柄攥住会抛 PermissionError(13,'拒绝访问')。宿主
+    自己写了重试工具但 chat 存储路径未启用，故在调用侧兜底。
+    """
+    # None 在末尾 = 最后一次尝试失败即抛出（对齐宿主 0.05/0.10/None 序列）
+    attempts = tuple(PERMISSION_RETRY_DELAYS) + (None,)
+    for index, delay in enumerate(attempts):
+        try:
+            return await chat_manager.get_or_create_chat(*args, **kwargs)
+        except PermissionError as exc:
+            if not _is_file_contention(exc) or delay is None:
+                raise  # 耗尽/非占用类 → 原样抛出，交调用方处理
+            logger.warning(
+                "get_or_create_chat 文件占用竞态，%.2fs 后重试"
+                "（第 %d 次重试，共 %d 次）：%r",
+                delay, index + 1, len(attempts) - 1, exc,
+            )
+            await asyncio.sleep(delay)
+
+
 async def _submit_turn(
     workspace,
     session_id: str,
@@ -134,8 +181,9 @@ async def _submit_turn(
         if registration_fields is not None
         else derive_registration_fields(request_context)
     )
-    chat = await workspace.chat_manager.get_or_create_chat(
-        session_id, user_id, "console", name=_chat_name(text), **reg,
+    chat = await _get_or_create_chat_with_retry(
+        workspace.chat_manager, session_id, user_id, "console",
+        name=_chat_name(text), **reg,
     )
 
     run_state = {"producer_cancelled": False, "producer_error": None}

@@ -1,5 +1,25 @@
 # 更新日志
 
+## v0.2.12（2026-12-17）
+
+SDK 声明抬到 1.2.0；wait「取消友好文案」尝试后**撤回**（SDK 层送不到，见下）。
+
+- **SDK 版本**：`plugin.json` 的 `sdk.version` 1.0.0 → 1.2.0（宿主 2.3.1 的 SDK 恰为 1.2.0），capabilities 保持 `["tools"]`（实际只用 PluginContext/ToolSpec/ToolResult，无需新增能力）。用宿主 `validate_sdk()` 实测 PASS。`README.md` 的 SDK 要求同步 1.2.0。`qwenpaw_version.min` 2.3.0 → 2.3.1（SDK 1.2.0 仅在 2.3.1+ 提供，低于此版本宿主加载会拒载），`README.md` 同步为 2.3.1+。
+- **wait 取消尝试 → 撤回**：曾实现「宿主停止按钮 → 工具在轮询 await 点捕获 CancelledError → 返回『用户手动取消了 wait』友好文案」。四路无上下文复审 + 真实 SDK 流层实测确认**该文案物理上送不到用户**：工具调用必经 `sdk.py` 的 `_stream_tool → _managed_stream`，其 `produce()` 每次 yield 前检查 `asyncio.current_task().cancelling()`（sdk.py:390-391）即抛 CancelledError 丢弃结果事件；宿主停止 → consumer（invoke）取消 → finally `stop_task(producer)` → producer `cancelling()>0` → handler 即便捕获后返回 ToolResult 也被丢弃。裸 asyncio 实验（task.result() 拿到返回值）绕过 SDK 流层，给了错误信心——单测绿但真机无效。故**整体回退 wait.py / test_notice_wait.py 到改动前**；wait 保持原语义（超时不停止会话），宿主停止走默认取消行为，子会话不受影响。
+- **官方「转入后台」按钮调研结论**：确实存在（前端 `useToolCallControl.ts` + `useBackgroundTaskWatcher.ts` + `toolCallsApi` 的 offload/kill），但属宿主 tool-call 生命周期治理，需 coordinator 登记条目、走内部 `/api/tool-calls/*`，**未在 SDK 27 个 capabilities 暴露**（实测 SDK_CAPABILITIES 长度 27）——插件无法声明「我的工具可 offload」。按作者决定不做（非"漏暴露"，是宿主不对插件开放的既有设计）。
+- **验证**：撤回后全量测试无 failed；schema 快照一致。
+
+
+## v0.2.11（2026-12-17）
+
+Windows 下 spawn 子会话偶发 `PermissionError(13,'拒绝访问')` 的调用侧兜底（治标；上游根治 issue 已产出待发）。
+
+- **根因**：QwenPaw 2.3.x 把 chat 元数据存为每 workspace 一份 `chats.json`，每次 CRUD 整文件 `os.replace` 原子替换；Windows 上目标文件被杀软/索引器/其他句柄攥住即抛 PermissionError（winerror 5/32/33）。宿主自带 `_replace_with_windows_retry` 但 `retry_windows_replace=True` 全项目仅 `config.py:4089` 一处启用，chat 存储路径裸奔。链路：`get_or_create_chat → upsert_chat → _save_sync → write_json_atomic → os.replace`。
+- **修复**：`submit.py` 新增 `_get_or_create_chat_with_retry`——仅对占用类 PermissionError 短退避重试（0.05/0.10，对齐宿主节奏；`get_or_create_chat` 幂等故安全）；判据 winerror 5/32/33 优先、无 winerror 时 errno 13 兜底（避免只读介质/ACL 永久错误也被无效退避）；`_submit_turn` 的建 chat 改走它，communicate/notice 三条调用链一并受益。`tools/spawn.py` 提交失败处补 `exc_info=True`，traceback 不再丢失。
+- **验证**：新增 6 条真测试（含退避 spy + 默认常量锁定 + winerror 白名单/反例）；定点突变 M3（去门）/M11（退避 no-op）/M12（常量改值）由逃逸转全 RED；两轮三路无上下文复审零 HIGH、零新增 MEDIUM；全量测试无 failed；schema 8 工具零漂移。
+- **issue 草稿**：按官方 bug report 模板产出，中文正文 + 字段标题英文原文；路径一律占位符，三路复审确认事实/行号全对、敏感信息零命中、误导性 `get_sync_path_lock` 替代建议已删。问题已经独立实证（源码核对 + Windows `os.replace` 占用实验 + 端到端 `JsonChatRepository.save()` 复现），是否发送由作者决定。
+
+
 ## v0.2.10（2026-12-13）
 
 recv 增强 + 内存态注册表安全修复 + runtime hook 注册位置修复 + 非 console 频道 channel 修复。

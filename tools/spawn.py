@@ -152,6 +152,8 @@ async def agent_tools_spawn(
             request_context=request_context,
         )
     except Exception as exc:  # noqa: BLE001
+        logger.error("spawn 子会话提交失败（target=%s）", target_agent_id,
+                     exc_info=True)
         return make_error("spawn 子会话", f"提交失败：{exc!r}")
     if not result.is_new_run:
         # 新生成 session_id 理论不可能忙（碰撞防御）
