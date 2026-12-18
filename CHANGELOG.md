@@ -1,5 +1,17 @@
 # 更新日志
 
+## v0.2.13（2026-12-19）
+
+可见区读取从「内存→json 两级回退」改为「**内存→transcript db→json 三级回退**」。
+
+- **根因**：QwenPaw 2.3 起新会话由 DatabaseSession 持有、不落 `sessions/*.json`（实测当前会话无对应 json 文件，但 341 个老会话仍有）。`fetch_normalized_messages` 的 json 回退对新会话失效；而老会话的 agent 实例早随进程重启从 `_LIVE` 消失，内存也读不到——两端都缺一条可靠回退。
+- **修复**：`session_reader.py` 新增中间级 `_from_transcript()`——走宿主公开 API `workspace.transcript_store.get_page(session_id, user_id, channel, before, limit)`，`before=page.next_before` 翻页至 `has_more=False`（200 页硬上限防死循环，游标不推进即停）。**关键时序（复审 M1/B-1 修复）**：宿主 `get_page` 是「页间最新在前、**页内时间正序**」两级结构，故按页收集 `pages[]` 后只 **prepend 页序列**（`for p in reversed(pages)`）、**页内保持宿主原序**，绝不整体 reverse 扁平列表（那样会倒转页内、正文错乱）。传 `max_bytes/max_content_blocks=sys.maxsize`（复审 M3）避免默认 40 blocks 把单条消息切成 fragment（metadata `qwenpaw_history_fragment` 会被 `classify_messages` 错判正文）。`get_page` 返回即 `qwenpaw.schemas.Message`，与 `classify_messages` 同形态、无需 `_from_state_dict` 解析。`_norm_deps()` 延迟 import 让 transcript 路径零依赖。json 级保留兼容但命中记 warning 留痕（择日废弃）。四个工具 `context_read/export/recv/wait` 共用此入口，均受益。
+- **验证**：两路无上下文子代理复审（A 代码正确性 / B 宿主契约实测）首轮均抓出上述 M1/B-1 致命 bug——原实现整体 reverse 导致正文落在中间态自言自语、单页会话正文为空；作者实测确认后修复。6 新测试（命中压过 json / 页间 prepend 页内正序 / 最新轮 body 判定 / 空降级 / 异常降级 / 游标停滞）+ 14 原有全绿；qwenpaw 环境全量 231 passed。宿主内真机：读 `sub-f81812b4` 得 81 条消息、ordinal 0→80 单调、正文为"审计完成。以下是完整报告…"（正确）；抛错哨兵验证 transcript 命中时 json 路径零触碰。
+- **复审第三轮建议修 A1/A2 已处理（2026-12-19）**：三轮复审双 PASS 后，把两条低优先级建议修一并做掉。A1：`classify_messages` 对未覆盖的宿主 `MessageType`（10 种中覆盖 6 种，function_call 系/mcp 系/progress/result 现网未触发）从静默跳过改为 `logger.warning` 留痕，不臆造映射——真机读 `sub-f81812b4` 81 条消息零 warning 误伤。A2：补 4 个 `caplog` 测试守护 S1 的三处提前 break warning（cap 跑满/has_more 无游标/游标停滞）+ A1 的 unknown_type warning；定点突变把 9 处 `logger.warning`→`logger.debug` 后 4 个测试全 RED、恢复后全绿。全量 235 passed（+4 新测试）。
+
+- **文档**：DESIGN「消息历史」节改为三级回退说明；MEMORY 当前状态 + 主题同步。未 bump 版本（作者未要求发版）。
+
+
 ## v0.2.12（2026-12-17）
 
 SDK 声明抬到 1.2.0；wait「取消友好文案」尝试后**撤回**（SDK 层送不到，见下）。

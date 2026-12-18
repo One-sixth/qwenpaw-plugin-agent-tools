@@ -1,11 +1,16 @@
 # -*- coding: utf-8 -*-
 """会话文件读取：宿主归一化适配 + 轮/块分类 + 正文/monologue 判定。
 
-复用宿主归一化（决策 11）：``session.get_session_state_dict`` →
-``AgentState.model_validate`` → ``agentscope_msg_to_message``（chats/api.py
-同款路径），一次性解决 tool_use/tool_call 双形态、timestamp 归一、hint 块
-排除、data 媒体块映射、scroll 占位过滤。插件只在归一化结果上做轮/块分类。
-"""
+读取来源三级回退（fetch_normalized_messages）：
+  1. 内存态 agent.state（运行中实时上下文，runtime hook 注册表）；
+  2. transcript db（qwenpaw 2.3+ 权威历史，catalog.get_page，返回归一化
+     Message 零解析）——新会话不落 session json，此级是主回退；
+  3. session json（legacy，择日废弃，命中记 warning 留痕）。
+
+复用宿主归一化（决策 11）：``AgentState.model_validate`` →
+``agentscope_msg_to_message``（chats/api.py 同款路径），一次性解决 tool_use/
+tool_call 双形态、timestamp 归一、hint 块排除、data 媒体块映射、scroll
+占位过滤。插件只在归一化结果上做轮/块分类。"""
 
 import logging
 from dataclasses import dataclass, field
@@ -64,25 +69,105 @@ def _msg_text(message) -> str:
     return "\n".join(parts)
 
 
-async def fetch_normalized_messages(workspace, session_id: str, user_id: str,
-                                    channel: str) -> list:
-    """读取会话消息并归一化（chats/api.py:876-930 同款归一化路径）。
+# transcript 每页 turn 数（宿主默认 HISTORY_PAGE_TURN_LIMIT=5；这里放宽
+# 减翻页次数，单页字节/块上限由宿主 max_bytes/max_content_blocks 兜底）
+_TRANSCRIPT_PAGE_LIMIT = 50
+# 翻页硬上限：防 next_before 不推进导致死循环（静默兜底禁令）
+_TRANSCRIPT_PAGE_CAP = 200
 
-    内存态优先（运行中实时上下文）：会话正在 run 时宿主力口磁盘为空，
-    改从 live_agents 注册表中取 agent.state（与磁盘 JSON 的 agent.state
-    同结构），复用 _from_state_dict 归一化。未命中 / 解析失败 / 空结果
-    回退磁盘。返回 List[Message]（qwenpaw.schemas 归一化形态）。
-    """
+
+def _norm_deps():
+    """宿主归一化依赖（延迟 import：transcript 路径零依赖）。"""
     from agentscope.state import AgentState
     from qwenpaw.app.chats.utils import (
         agentscope_msg_to_message,
         parse_legacy_memory_state,
     )
+    return AgentState, agentscope_msg_to_message, parse_legacy_memory_state
 
-    # 内存态优先：命中运行中 agent → agent.state 归一化
+
+async def _from_transcript(workspace, session_id: str, user_id: str,
+                           channel: str) -> list:
+    """transcript db 回退（2.3+ 权威历史）：catalog.get_page 翻页读全量。
+
+    get_page 返回的即 qwenpaw.schemas.Message（role/type/content/metadata
+    与 classify_messages 同形态），直接返回、无需解析。**页内已是时间正序**
+    （宿主 transcript.py 取 DESC 后 reverse；TranscriptPage docstring:
+    "chronological display order"）——复审 M1：绝不能再 reverse 页内。
+    页间关系：第一页 before=None = 最新页，后续 before=next_before 逐页更旧
+    → 更早的页 **prepend** 到结果前（对齐宿主 api.py 的拼法）。
+
+    传 max_bytes/max_content_blocks=sys.maxsize（对齐宿主 full-history，
+    复审 M3）：避免默认 40 blocks 预算把单条消息切成 fragment（metadata
+    qwenpaw_history_fragment），classify_messages 不识别 fragment 会错判正文。
+
+    workspace 无 transcript_store（测试/旧宿主）→ 返回 []，由调用方降级。
+    """
+    import sys
+
+    catalog = getattr(workspace, "transcript_store", None)
+    if catalog is None:
+        return []
+    pages: list[list] = []          # 每页消息（页内时间正序，保持原样）
+    before = None
+    for i in range(_TRANSCRIPT_PAGE_CAP):
+        page = catalog.get_page(
+            session_id=session_id, user_id=user_id, channel=channel,
+            before=before, limit=_TRANSCRIPT_PAGE_LIMIT,
+            max_bytes=sys.maxsize, max_content_blocks=sys.maxsize,
+        )
+        if not page:
+            if i:  # 中途页变 None（首页 None=会话无 transcript，正常）
+                logger.warning(
+                    "transcript 翻页中断（session=%s，第 %d 页为 None），"
+                    "结果不完整", str(session_id or "")[:30], i,
+                )
+            break
+        pages.append(list(getattr(page, "messages", []) or []))
+        if not getattr(page, "has_more", False):
+            break
+        nxt = getattr(page, "next_before", None)
+        if nxt is None:  # has_more=True 却无游标 → 截断，留痕（复审 S1）
+            logger.warning(
+                "transcript has_more=True 但无 next_before（session=%s），"
+                "结果不完整", str(session_id or "")[:30],
+            )
+            break
+        if nxt == before:  # 游标不推进 → 停，防死循环
+            logger.warning(
+                "transcript 游标停滞（session=%s），提前终止翻页",
+                str(session_id or "")[:30],
+            )
+            break
+        before = nxt
+    else:
+        logger.warning(
+            "transcript 翻页达 %d 页上限（session=%s），结果可能不完整",
+            _TRANSCRIPT_PAGE_CAP, str(session_id or "")[:30],
+        )
+    # 页间 prepend（更早的页在前）、页内保持宿主返回的正序；不 reverse
+    collected: list = []
+    for p in reversed(pages):
+        collected.extend(p)
+    return collected
+
+
+async def fetch_normalized_messages(workspace, session_id: str, user_id: str,
+                                    channel: str) -> list:
+    """读取会话消息并归一化（三级来源，见模块 docstring）。
+
+    1. 内存态（运行中实时上下文）：从 live_agents 注册表取 agent.state，
+       未命中 / 空结果 / 异常 → 下一级；
+    2. transcript db（2.3+ 权威历史）：get_page 翻页读全量，零解析；
+    3. session JSON（legacy，择日废弃）：命中记 warning 留痕。
+
+    Returns:
+        List[Message]（qwenpaw.schemas 归一化形态）；全空返回 []。
+    """
+    # ── 1. 内存态优先 ──────────────────────────────────────
     # 四元组身份键（与注册侧 HookContext 同口径）：workspace 自带 agent_id，
     # user_id/channel 由调用方传入；get_agent 内部对 session_id="default"
-    # 哨兵 fail-closed 返回 None → 自然回退磁盘。
+    # 哨兵 fail-closed 返回 None → 自然回退下一级。
     # 双导入路径：包内相对 / 测试扁平绝对（root 在 sys.path）
     try:
         try:
@@ -91,7 +176,11 @@ async def fetch_normalized_messages(workspace, session_id: str, user_id: str,
             from live_agents import get_agent
         agent_id = str(getattr(workspace, "agent_id", "") or "")
         agent = await get_agent(agent_id, user_id, session_id, channel)
-    except Exception:  # noqa: BLE001  注册表不可用 → 走磁盘
+    except Exception:  # noqa: BLE001  注册表不可用 → 走下一级（复审 S2）
+        logger.warning(
+            "live agent 注册表读取失败（session=%s），回退 transcript/磁盘",
+            str(session_id or "")[:30], exc_info=True,
+        )
         agent = None
     if agent is not None:
         try:
@@ -100,26 +189,42 @@ async def fetch_normalized_messages(workspace, session_id: str, user_id: str,
             if isinstance(raw, dict) and raw:
                 msgs = _from_state_dict(
                     {"agent": {"state": raw}}, session_id,
-                    AgentState, agentscope_msg_to_message,
-                    parse_legacy_memory_state,
+                    *_norm_deps(),
                 )
-                if msgs:  # 空结果不算命中，继续走磁盘兜底
+                if msgs:  # 空结果不算命中，继续回退
                     return msgs
-        except Exception:  # noqa: BLE001  内存态损坏 → 回退磁盘
+        except Exception:  # noqa: BLE001  内存态损坏 → 回退下一级
             # warning 级（非 debug）：降级后用户症状与修复前相同（读不到），
             # 若为宿主结构变化导致必须可见，不能静默吞掉（复审 MEDIUM-1）
             logger.warning(
-                "内存态归一化失败（session=%s），回退磁盘（运行中读取可能为空）",
+                "内存态归一化失败（session=%s），回退 transcript/磁盘",
                 str(session_id or "")[:30], exc_info=True,
             )
 
-    # 回退：磁盘 session 文件
+    # ── 2. transcript db 回退（2.3+ 权威历史，零解析）────────
+    try:
+        msgs = await _from_transcript(workspace, session_id, user_id, channel)
+        if msgs:
+            return msgs
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "transcript 回退失败（session=%s），降级 session JSON",
+            str(session_id or "")[:30], exc_info=True,
+        )
+
+    # ── 3. session JSON 兼容兜底（择日废弃，复审 S3）──────────
+    # 有 transcript_store 却降级到 json = 真意外（新机制失效）→ warning；
+    # 无 transcript_store（测试/旧宿主）走 json 是预期 → debug 避免噪音。
+    _json_msg = "读取 legacy session JSON（session=%s）——择日废弃"
+    if getattr(workspace, "transcript_store", None) is not None:
+        logger.warning(_json_msg, str(session_id or "")[:30])
+    else:
+        logger.debug(_json_msg, str(session_id or "")[:30])
     state = await workspace.session.get_session_state_dict(
         session_id, user_id, channel,
     )
     return _from_state_dict(
-        state, session_id,
-        AgentState, agentscope_msg_to_message, parse_legacy_memory_state,
+        state, session_id, *_norm_deps(),
     )
 
 
@@ -223,6 +328,15 @@ def classify_messages(messages) -> List[Turn]:
                 kind="media", role=role, timestamp=timestamp,
                 text=f"[{mtype}]",
             ))
+        else:
+            # A1（复审第三轮）：宿主 MessageType 共 10 种，本函数覆盖 6 种
+            # （含 media）；现网 transcript 只见前 4 种，未覆盖的 function_call
+            # 系/mcp 系/progress/result 若出现会静默丢内容——显式留痕，
+            # 不静默吞（静默兜底禁令），也不臆造映射。
+            logger.warning(
+                "classify_messages 跳过未覆盖的消息类型（type=%s，role=%s），"
+                "内容未进入时间线", mtype, role,
+            )
 
     if opened:
         turns.append(current)

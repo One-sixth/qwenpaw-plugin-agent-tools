@@ -9,6 +9,7 @@ fetch_normalized_messages 内存命中优先 / 未命中回退磁盘 / 空结果
 """
 
 import asyncio
+import logging
 import sys
 import types
 from contextlib import contextmanager
@@ -259,9 +260,10 @@ class _FakeSession:
 
 
 class _FakeWorkspace:
-    def __init__(self, raw):
+    def __init__(self, raw, transcript_store=None):
         self.session = _FakeSession(raw)
-
+        self.transcript_store = transcript_store  # None=无 transcript（走 json）
+        self.agent_id = "default"
 
 def _texts(msgs):
     return [c.text for m in msgs for c in (m.content or [])
@@ -515,3 +517,311 @@ def test_ctx_identity_defaults_match_reader_sentinels():
 
         assert live_agents._ctx_identity(Ctx()) == (
             "a", "default", "sub-defaults", "console")
+
+
+# ── transcript db 回退专项（2.3+ 权威历史，新会话不落 json） ──
+
+
+class _FakeTranscriptPage:
+    def __init__(self, messages, next_before=None, has_more=False):
+        self.messages = messages          # 页内时间正序（宿主真实契约）
+        self.next_before = next_before
+        self.has_more = has_more
+
+
+class _FakeCursor:
+    """模拟宿主 TranscriptCursor（frozen dataclass，按值 ==）。"""
+
+    def __init__(self, n):
+        self.n = n
+
+    def __eq__(self, other):
+        return isinstance(other, _FakeCursor) and self.n == other.n
+
+    def __hash__(self):
+        return hash(self.n)
+
+
+class _FakeTranscriptStore:
+    """catalog.get_page 的 fake：按 before 游标逐页返回预置页。"""
+
+    def __init__(self, pages):
+        self.pages = pages          # list[_FakeTranscriptPage]，index 0=最新页
+        self.calls = []             # 记录 kwargs 验证翻页/预算参数
+
+    def get_page(self, *, session_id, user_id, channel, before=None,
+                 limit=20, **kw):
+        self.calls.append({"before": before, "limit": limit, **kw})
+        if before is None:
+            return self.pages[0] if self.pages else None
+        idx = before.n if isinstance(before, _FakeCursor) else 0
+        return self.pages[idx] if idx < len(self.pages) else None
+
+
+def _tr_msg(text, role="assistant", mtype="message"):
+    return StubMsg(role, mtype, [StubContent(text=text)],
+                   timestamp="2026-12-19T10:00:00")
+
+
+@pytest.mark.asyncio
+async def test_fetch_transcript_hit_beats_json(monkeypatch):
+    """内存未命中 → transcript 命中 → 返回 transcript 消息，磁盘不读。"""
+    import live_agents
+    import session_reader
+
+    page = _FakeTranscriptPage([_tr_msg("transcript正文")])
+    store = _FakeTranscriptStore([page])
+    ws = _FakeWorkspace(_state_dict("json旧内容"), transcript_store=store)
+
+    async def fake_get(*a, **k):
+        return None
+
+    monkeypatch.setattr(live_agents, "get_agent", fake_get)
+    msgs = await session_reader.fetch_normalized_messages(
+        ws, "sub-tr", "default", "console")
+    assert "transcript正文" in _texts(msgs)
+    assert "json旧内容" not in _texts(msgs)
+    assert ws.session.calls == 0  # 磁盘未读
+    assert len(store.calls) == 1
+    assert store.calls[0]["limit"] == session_reader._TRANSCRIPT_PAGE_LIMIT
+    # M3：必须传满预算，否则超 40 blocks 会切 fragment
+    import sys
+    assert store.calls[0]["max_bytes"] == sys.maxsize
+    assert store.calls[0]["max_content_blocks"] == sys.maxsize
+
+
+@pytest.mark.asyncio
+async def test_fetch_transcript_paging_prepend_keeps_page_order(monkeypatch):
+    """真实契约：页内正序 + 更早页 prepend；页内顺序不得被倒转（复审 M1）。"""
+    import live_agents
+    import session_reader
+
+    # 最新页（index 0）页内正序 ["新a","新b"]；更早页（index 1）正序 ["旧"]
+    p0 = _FakeTranscriptPage(
+        [_tr_msg("新a"), _tr_msg("新b")],
+        next_before=_FakeCursor(1), has_more=True)
+    p1 = _FakeTranscriptPage([_tr_msg("旧")], next_before=None,
+                             has_more=False)
+    store = _FakeTranscriptStore([p0, p1])
+    ws = _FakeWorkspace(None, transcript_store=store)
+
+    async def fake_get(*a, **k):
+        return None
+
+    monkeypatch.setattr(live_agents, "get_agent", fake_get)
+    msgs = await session_reader.fetch_normalized_messages(
+        ws, "sub-page", "default", "console")
+    # prepend：更早页在前 → ["旧"] + ["新a","新b"]；页内保持正序
+    assert _texts(msgs) == ["旧", "新a", "新b"]
+    assert [c["before"] for c in store.calls] == [None, _FakeCursor(1)]
+
+
+@pytest.mark.asyncio
+async def test_fetch_transcript_body_is_last_in_turn(monkeypatch):
+    """正文判定：最新一轮最后一条 assistant text 必须是 body（M1 回归）。"""
+    import live_agents
+    import session_reader
+
+    # 单页、页内正序：user 提问 + 两条 assistant（前=自言自语，后=最终正文）
+    page = _FakeTranscriptPage([
+        _tr_msg("用户问题", role="user", mtype="message"),
+        _tr_msg("中间自言自语"),
+        _tr_msg("最终答案"),
+    ])
+    store = _FakeTranscriptStore([page])
+    ws = _FakeWorkspace(None, transcript_store=store)
+
+    async def fake_get(*a, **k):
+        return None
+
+    monkeypatch.setattr(live_agents, "get_agent", fake_get)
+    msgs = await session_reader.fetch_normalized_messages(
+        ws, "sub-body", "default", "console")
+    turns = session_reader.classify_messages(msgs)
+    assert len(turns) == 1
+    assert turns[0].body_text == "最终答案"       # 不是中间自言自语
+    mono = [b.text for b in turns[0].blocks if b.kind == "monologue"]
+    assert "中间自言自语" in mono
+
+
+@pytest.mark.asyncio
+async def test_fetch_transcript_empty_falls_back_to_json(monkeypatch):
+    """transcript 返回空（会话未登记）→ 降级 session json。"""
+    import live_agents
+    import session_reader
+
+    store = _FakeTranscriptStore([_FakeTranscriptPage([])])
+    ws = _FakeWorkspace(_state_dict("json兜底"), transcript_store=store)
+
+    async def fake_get(*a, **k):
+        return None
+
+    monkeypatch.setattr(live_agents, "get_agent", fake_get)
+    with _stub_normalization_deps():
+        msgs = await session_reader.fetch_normalized_messages(
+            ws, "sub-empty-tr", "default", "console")
+    assert "json兜底" in _texts(msgs)
+    assert ws.session.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_transcript_error_falls_back_to_json(monkeypatch):
+    """transcript.get_page 抛异常 → 吞掉降级 json（不静默失败）。"""
+    import live_agents
+    import session_reader
+
+    class _BoomStore:
+        def get_page(self, **kw):
+            raise RuntimeError("transcript db locked")
+
+    ws = _FakeWorkspace(_state_dict("json兜底2"), transcript_store=_BoomStore())
+
+    async def fake_get(*a, **k):
+        return None
+
+    monkeypatch.setattr(live_agents, "get_agent", fake_get)
+    with _stub_normalization_deps():
+        msgs = await session_reader.fetch_normalized_messages(
+            ws, "sub-err-tr", "default", "console")
+    assert "json兜底2" in _texts(msgs)
+    assert ws.session.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_transcript_cursor_stall_no_infinite_loop(monkeypatch):
+    """游标不推进（next_before==before）→ 停，防死循环。"""
+    import live_agents
+    import session_reader
+
+    class _StallStore:
+        def __init__(self):
+            self.calls = 0
+
+        def get_page(self, *, before=None, limit=20, **kw):
+            self.calls += 1
+            stall = _FakeCursor(5)
+            if before is None:
+                return _FakeTranscriptPage(
+                    [_tr_msg("X")], next_before=stall, has_more=True)
+            # before 仍是同一个 5 → 应触发停止
+            return _FakeTranscriptPage(
+                [_tr_msg("Y")], next_before=stall, has_more=True)
+
+    store = _StallStore()
+    ws = _FakeWorkspace(None, transcript_store=store)
+
+    async def fake_get(*a, **k):
+        return None
+
+    monkeypatch.setattr(live_agents, "get_agent", fake_get)
+    msgs = await session_reader.fetch_normalized_messages(
+        ws, "sub-stall", "default", "console")
+    assert store.calls == 2  # 两页即停，未死循环
+    assert "X" in _texts(msgs) and "Y" in _texts(msgs)
+
+
+# ── A1/A2 防御测试（复审第三轮建议修，2026-12-19） ──
+
+
+def test_classify_messages_warns_unknown_type(caplog):
+    """A1：未覆盖的 MessageType 不留静默——warning 留痕、内容不臆造。"""
+    import session_reader
+
+    # 宿主 10 种 MessageType 中 classify_messages 未覆盖的（function_call 系等）
+    unknown = StubMsg("assistant", "function_call",
+                      [StubContent(text="应被留痕")],
+                      timestamp="2026-12-19T10:00:00")
+    with caplog.at_level(logging.WARNING, logger="session_reader"):
+        turns = session_reader.classify_messages([unknown])
+    assert any("跳过未覆盖的消息类型" in r.getMessage() for r in caplog.records)
+    # 不臆造映射：该消息不进时间线（turns 为空或被跳过）
+    assert all(b.kind != "tool_call" for t in turns for b in t.blocks)
+
+
+@pytest.mark.asyncio
+async def test_transcript_cap_warning_guarded(caplog, monkeypatch):
+    """A2：200 页 cap 跑满必须 warning 留痕（静音则此测试 RED）。"""
+    import live_agents
+    import session_reader
+
+    class _EndlessStore:
+        """永远 has_more=True、游标递增——迫使跑满 200 页上限。"""
+
+        def __init__(self):
+            self.calls = 0
+
+        def get_page(self, *, before=None, limit=20, **kw):
+            self.calls += 1
+            n = 0 if before is None else before.n + 1
+            return _FakeTranscriptPage(
+                [_tr_msg(f"page{n}")], next_before=_FakeCursor(n),
+                has_more=True,
+            )
+
+    store = _EndlessStore()
+    ws = _FakeWorkspace(None, transcript_store=store)
+
+    async def fake_get(*a, **k):
+        return None
+
+    monkeypatch.setattr(live_agents, "get_agent", fake_get)
+    with caplog.at_level(logging.WARNING, logger="session_reader"):
+        msgs = await session_reader.fetch_normalized_messages(
+            ws, "sub-cap", "default", "console")
+    assert store.calls == session_reader._TRANSCRIPT_PAGE_CAP
+    assert any("页上限" in r.getMessage() and "不完整" in r.getMessage()
+               for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_transcript_no_cursor_warning_guarded(caplog, monkeypatch):
+    """A2：has_more=True 却无 next_before 必须 warning（截断留痕）。"""
+    import live_agents
+    import session_reader
+
+    # has_more=True 但 next_before=None → 触发 S1 的无游标 warning
+    store = _FakeTranscriptStore([
+        _FakeTranscriptPage([_tr_msg("X")], next_before=None, has_more=True),
+    ])
+    ws = _FakeWorkspace(None, transcript_store=store)
+
+    async def fake_get(*a, **k):
+        return None
+
+    monkeypatch.setattr(live_agents, "get_agent", fake_get)
+    with caplog.at_level(logging.WARNING, logger="session_reader"):
+        await session_reader.fetch_normalized_messages(
+            ws, "sub-nocursor", "default", "console")
+    assert any("has_more=True 但无 next_before" in r.getMessage()
+               for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_transcript_cursor_stall_warning_guarded(caplog, monkeypatch):
+    """A2：游标停滞必须 warning（防死循环分支留痕）。"""
+    import live_agents
+    import session_reader
+
+    class _StallStore:
+        def __init__(self):
+            self.calls = 0
+
+        def get_page(self, *, before=None, limit=20, **kw):
+            self.calls += 1
+            stall = _FakeCursor(5)
+            if before is None:
+                return _FakeTranscriptPage(
+                    [_tr_msg("X")], next_before=stall, has_more=True)
+            return _FakeTranscriptPage(
+                [_tr_msg("Y")], next_before=stall, has_more=True)
+
+    ws = _FakeWorkspace(None, transcript_store=_StallStore())
+
+    async def fake_get(*a, **k):
+        return None
+
+    monkeypatch.setattr(live_agents, "get_agent", fake_get)
+    with caplog.at_level(logging.WARNING, logger="session_reader"):
+        await session_reader.fetch_normalized_messages(
+            ws, "sub-stall-warn", "default", "console")
+    assert any("游标停滞" in r.getMessage() for r in caplog.records)
