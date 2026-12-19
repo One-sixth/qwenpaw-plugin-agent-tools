@@ -12,8 +12,13 @@ agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会�
 - 版本细节：见 `CHANGELOG.md`（每批次完整记录）
 
 ## 当前状态
+> - **前端气泡探测降频 + 后台休眠（架构决策）**：`frontend/index.js` 的 `PROBE_INTERVAL_MS` 1000ms→6000ms，新增 `visibilitychange` 监听（`document.hidden` → `stopProbe()` 停定时器零请求；回前台立即补探一次 + `startProbe()` 恢复），原 `setInterval` 改为幂等启停。动机=降低两插件对后端 `/console/push-messages` 的轮询请求量（合计约 2.4/s→0.73/s；宿主自身 2.5s 轮询保留）。**不漏消息的关键**：气泡在宿主 `console_push_store` 存活 60s，6s 轮询在存活窗内有 10 次机会。气泡格式/`chat_id` 反查父会话/T1/T2 判据/两道安全闸/单次闸/去重 key/SPA 标记全未动，后端无改动。**已知边界（改动前同样存在）**：气泡产生后页面在后台超过 60s → 气泡被 TTL prune、前端补探拿不到、不触发刷新（通知仍经唤醒通道送达会话）。两路无上下文子代理复审 PASS，实机探针实测前台 0.79/s、后台 65s 仅 0.18/s（21s 大空白）、切回恢复。
 
-- **可见区读取三级回退（2026-12-19，未 bump 版本）**：`fetch_normalized_messages` 从「内存→json 两级」改为「**内存→transcript db→json 三级**」。根因：QwenPaw 2.3 新会话不落 `sessions/*.json`（实测当前会话无对应 json），json 回退对新会话失效；但老会话有 json、内存实例已随重启消失，故 json 保留兼容（择日废弃，命中记 warning）。中间级用宿主公开 API `workspace.transcript_store.get_page(..., max_bytes/max_content_blocks=sys.maxsize)` 翻页读全量（`before=page.next_before` 至 `has_more=False`，200 页硬上限防死循环）。**时序铁律（复审 M1/B-1 抓出的致命 bug）**：宿主 `get_page` 页间最新在前、**页内时间正序**，必须按页收集 `pages[]` 后只 prepend 页序列（`for p in reversed(pages)`）、页内保持原序——绝不整体 reverse 扁平列表（会倒转页内，让 classify_messages 把中间态自言自语判为正文、单页会话正文为空）。`get_page` 返回即 `qwenpaw.schemas.Message` 零解析；`_norm_deps()` 延迟 import 让 transcript 路径零归一化依赖。`context_read/export/recv/wait` 四工具共用受益。两路无上下文子代理复审（A 代码/B 契约实测）首轮均抓出 M1/B-1 致命 bug，作者实测确认后修复（+ M3 满预算防 fragment 切片、S1~S3 warning 留痕）。6 新测试（含 prepend 页内正序 + 最新轮 body 判定）+ 14 原有全绿；宿主内真机：`sub-f81812b4` 81 条、ordinal 0→80 单调、正文为"审计完成…"（正确）、json 零触碰。**三轮复审全 PASS**（A/B 各三轮，第三轮真实工具端到端确认 bug 消除无新 bug；报告 `review_A_code.md` / `review_B_runtime.md`），已打包热装生效并实机验收。复审 A1/A2 建议修已处理：A1 `classify_messages` 未覆盖 MessageType 从静默跳过改 warning 留痕（真机零误伤）、A2 补 4 个 caplog 测试守护 S1 warning（9 处 warning→debug 突变后 4 测试全 RED）。qwenpaw 全量 235 绿。DESIGN「消息历史」节已同步。未 commit。
+
+
+> - **可见区读取三级回退（架构决策）**：`fetch_normalized_messages` 从「内存→json 两级」改为「**内存→transcript db→json 三级**」。根因：QwenPaw 2.3 新会话不落 `sessions/*.json`（新会话实测无对应 json，老会话仍有），json 回退对新会话失效、老会话内存实例又随重启消失，两端都缺可靠回退。中间级 `workspace.transcript_store.get_page(..., max_bytes/max_content_blocks=sys.maxsize)` 翻页读全量，返回 `qwenpaw.schemas.Message` 零解析（与 `classify_messages` 同形态）；json 级保留兼容但命中记 warning（择日废弃）。
+>   - **时序铁律（复审抓出的致命 bug，务必遵守）**：宿主 `get_page` 是「页间最新在前、**页内时间正序**」两级结构（`transcript.py` 取 DESC 后已 reverse），必须按页收集 `pages[]` 后只 prepend 页序列（`for p in reversed(pages)`）、**页内保持原序**——绝不整体 reverse 扁平列表（会倒转页内、让正文落到中间态自言自语）。传 `sys.maxsize` 满预算避免默认 40 blocks 切 fragment（`qwenpaw_history_fragment` 会被错判正文）。
+>   - 四工具 `context_read/export/recv/wait` 共用此入口受益；`_norm_deps()` 延迟 import 让 transcript 路径零归一化依赖。复审 A1/A2 已处理：`classify_messages` 未覆盖 MessageType 改 warning 留痕（不臆造映射）、补 caplog 断言守护 warning 分支（warning→debug 突变后测试变红）。设计决策见「设计决策要点」、可泛化知识见小窝知识库《QwenPaw会话落盘时机与内存态读取》、流水线见「改进历史」与本日 session 笔记。
 
 
 - **v0.2.9 后续 hotfix（2026-12-13，三批合一）**：① **recv 增强**——返回首段恒为状态行「（最新轮状态：X条思考，Y条工具调用，Z条自言自语）」（独立段落最前；工具只数真实 `tool_call`，避免与 tool_result 双计翻倍），无正文且无自言自语时按 manager 簿记 `latest_turn.status` 分三档提示：非终态=原 RECV_EMPTY、completed=「已正常结束但无正文」、cancelled/failed=「可能已被意外停止」；schema 描述按作者要求保留原简洁版（不写状态行）。② **安全最小修复**——`_LIVE` 注册表 key 从 session_id 单键改为 `(agent_id,user_id,session_id,channel)` 四元组（PoC 坐实单键会串线：传 B 身份读到 A 的实时内存态），session_id=`"default"` 哨兵 fail-closed，缺项回落对齐读取侧（user=default / channel=console）；两路复审抓 3 条假绿 + HIGH-8（回落不对称致内存态静默失效）均已修。③ **hook 注册位置**——从 `_activate` 移到 `register()`：`register_runtime_hook` 的 startup hook 在加载事务 fire，`_activate` 晚一步使 intent 永不投影到 workspace（实机+反事实实锤）。④ **非 console 频道 spawn**——`SpawnRecord.channel` 固定 `"console"`（子会话提交/存盘恒在 `sessions/console/`，父 wake_channel/request_context 不动）。DESIGN §3.9④ 已同步状态行/三档提示；四路全面复审零 HIGH（历史 `<用户主目录>` 路径按作者裁定不算泄露、不处置），11 组定点突变全 RED 零假绿。详见 CHANGELOG + 知识库《QwenPaw会话落盘时机与内存态读取》。
@@ -102,6 +107,10 @@ agent / 子 agent 会话管理插件：spawn 其他 agent 模板的持久子会�
 
 
 ## 改进历史
+
+> - 前端气泡探测降频 + 后台休眠：两路子代理复审 PASS + 实机探针验证（前台 0.79/s、后台 21s 空白区）；决策与边界见「当前状态」降频条，可泛化知识见知识库《QwenPaw插件后台任务与唤醒机制》，细节见 CHANGELOG v0.2.14 段
+
+> - 可见区读取三级回退改造（内存→transcript→json）：两路子代理三轮无上下文复审（首轮抓 reverse 致命 bug、二三轮 PASS）+ A1/A2 防御 + 发版；决策与知识见「当前状态」三级回退条，可泛化知识见知识库《QwenPaw会话落盘时机与内存态读取》，细节见 CHANGELOG v0.2.13 段与本日 session 笔记
 
 - 运行中读内存态落地：两路无上下文复审 + 抽验修假绿测试/零覆盖分支/skip-agent 误删/降级可见性，三轮实机验收（PoC + 热装 + 终审）通过，已发版；决策与知识见上方主题条目，细节见 CHANGELOG 对应版本段
 - v0.2.9 后续 hotfix（recv 增强 + 安全四元组 + hook 注册位置 + 非 console channel）：四路全面复审 + 抽验修假绿/口径误导，多轮实机验收；决策见「当前状态」hotfix 条与「设计决策要点」，知识见知识库两篇，细节见本日 session 笔记 `memory/2026-12-13/agent-tools-recv-context-read-security.md`
